@@ -334,7 +334,7 @@ pub unsafe extern "C" fn irys_scene_from_meshes(
                 }
             }
             let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-6);
-            let (cx, cy, r, z) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ext * 6.0, lo[2] - ext * 1e-4);
+            let (cx, cy, r, z) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ext * 60.0, lo[2] - ext * 1e-4);
             scene.materials.push(Material::new(
                 "floor",
                 OpenPbr { base_color: [0.30, 0.31, 0.33], specular_roughness: 0.6, ..OpenPbr::default() },
