@@ -78,13 +78,23 @@ impl Present {
     /// Render `cam` and write the frame into the target: one submit, one
     /// wait (so the caller may present it at once), nothing read back.
     pub fn render(&self, look: &GpuLook, cam: &Camera, o: &Opts) -> f64 {
+        self.render_samples(look, cam, o, 0, o.spp)
+    }
+
+    /// Progressive: trace samples `first_sample .. first_sample + n` on top
+    /// of what the accumulator already holds (it is cleared when
+    /// `first_sample` is 0) and present the mean of all of them. Each call is
+    /// one submit and one wait, so a viewport can call it once per display
+    /// frame and watch the image converge.
+    pub fn render_samples(&self, look: &GpuLook, cam: &Camera, o: &Opts, first_sample: u32, n: u32) -> f64 {
         let t0 = std::time::Instant::now();
         let (dev, q) = (&self.ctx.device, &self.ctx.queue);
-        let p: [u32; 8] = [self.size.0 as u32, self.size.1 as u32, 0, 0, (1.0 / o.spp.max(1) as f32).to_bits(), 0, 0, 0];
+        let total = (first_sample + n).max(1);
+        let p: [u32; 8] = [self.size.0 as u32, self.size.1 as u32, 0, 0, (1.0 / total as f32).to_bits(), 0, 0, 0];
         q.write_buffer(&self.params, 0, bytemuck::cast_slice(&p));
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut slot = 0;
-        look.encode_frame(&mut enc, cam, o, &mut slot);
+        look.encode_samples(&mut enc, cam, o, first_sample, n, &mut slot);
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             pass.set_pipeline(&self.pipe);

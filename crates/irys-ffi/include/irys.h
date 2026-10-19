@@ -3,6 +3,7 @@
  * message otherwise. Handles are not thread-safe. */
 #ifndef IRYS_H
 #define IRYS_H
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -23,6 +24,45 @@ void irys_context_destroy(IrysContext *c);
 IrysScene *irys_scene_load(const IrysContext *c, const char *export_dir, const char *splat_ply,
                            uint32_t width, uint32_t height);
 void irys_scene_destroy(IrysScene *s);
+
+/* Mesh ingest: a scene from the caller's own geometry. Each mesh carries its
+ * object-space positions (3 floats/vertex), optional normals (NULL = flat),
+ * triangle indices and a material index. Instances place meshes:
+ * instance_mesh[k] and instance_xf[12k..] (row-major 3x4 object -> world).
+ * World Z is up; units are the caller's. Lit by a studio sky + sun;
+ * IRYS_FLOOR adds a matte floor under the lowest point. */
+typedef struct IrysMeshDesc {
+  const float *positions;
+  const float *normals;
+  size_t vertex_count;
+  const uint32_t *indices;
+  size_t index_count;
+  uint32_t material;
+} IrysMeshDesc;
+typedef struct IrysMaterialDesc {
+  float base_color[3]; /* linear Rec.709 */
+  float metallic;
+  float roughness;
+  float transmission;
+} IrysMaterialDesc;
+#define IRYS_FLOOR 1u
+IrysScene *irys_scene_from_meshes(const IrysContext *c,
+                                  const IrysMeshDesc *meshes, size_t n_meshes,
+                                  const IrysMaterialDesc *materials, size_t n_materials,
+                                  const uint32_t *instance_mesh, const float *instance_xf,
+                                  size_t n_instances, uint32_t width, uint32_t height,
+                                  uint32_t flags);
+/* Move the instances (n = the count given at creation, 12 floats each).
+ * TLAS only; restarts progressive accumulation. */
+int irys_scene_set_transforms(IrysScene *s, const float *xf, size_t n);
+/* Camera by eye / target / up and vertical fov; restarts accumulation. */
+int irys_scene_set_look_at(IrysScene *s, const double eye[3], const double target[3],
+                           const double up[3], double vfov_deg);
+/* Progressive: add spp samples to the running image and present its mean
+ * into the IOSurface. irys_scene_sample_count() = samples so far. */
+int irys_scene_accumulate_iosurface(IrysScene *s, const void *iosurface, uint32_t spp);
+uint32_t irys_scene_sample_count(const IrysScene *s);
+int irys_scene_reset(IrysScene *s);
 
 /* OpenCV pinhole intrinsics (pixels) and the camera -> world pose: rot is
  * row-major 3x3 whose columns are the optical axes (x right, y down, z

@@ -26,7 +26,7 @@ use std::ptr::NonNull;
 use irys_diff::look::openpbr::OpenPbr;
 use irys_diff::look::pinhole::Pinhole;
 use irys_diff::look::present::Present;
-use irys_diff::look::scene::{Camera, LookScene, Material};
+use irys_diff::look::scene::{Camera, Equirect, Instance, LookScene, Material, Mesh, Sun, mask};
 use irys_diff::look::scene_gpu::{GpuLook, Opts};
 use irys_gpu::{GpuContext, wgpu};
 
@@ -56,6 +56,14 @@ pub struct IrysScene {
     look: GpuLook,
     camera: Camera,
     targets: HashMap<usize, (wgpu::Texture, Present)>,
+    /// Samples in the accumulator since the view last changed
+    /// (progressive rendering); reset by any camera or instance change.
+    accumulated: u32,
+    /// Placements the caller owns; anything after them (the studio floor)
+    /// is the scene's and survives [`irys_scene_set_transforms`].
+    user_instances: usize,
+    /// The scene's own trailing placements.
+    fixed_instances: Vec<Instance>,
 }
 
 /// The process's GPU (shared by every context); null without one, or
@@ -139,7 +147,7 @@ pub unsafe extern "C" fn irys_scene_load(
         scene.size = size;
         let cloud = ply.map(|p| irys_light::PlyCloud::load(p)).transpose()?;
         let look = GpuLook::with_splats(c.ctx, &scene, cloud.as_ref()).ok_or("no ray queries")?;
-        Ok(IrysScene { look, camera: scene.camera, targets: HashMap::new() })
+        Ok(IrysScene::new(look, scene.camera, scene.instances.len(), Vec::new()))
     })();
     match r {
         Ok(s) => Box::into_raw(Box::new(s)),
@@ -148,6 +156,287 @@ pub unsafe extern "C" fn irys_scene_load(
             std::ptr::null_mut()
         }
     }
+}
+
+impl IrysScene {
+    fn new(look: GpuLook, camera: Camera, user_instances: usize, fixed_instances: Vec<Instance>) -> Self {
+        IrysScene { look, camera, targets: HashMap::new(), accumulated: 0, user_instances, fixed_instances }
+    }
+}
+
+/// One triangle mesh for [`irys_scene_from_meshes`]: object-space positions
+/// (3 floats per vertex), optional per-vertex normals (same count, or null
+/// for flat shading), triangle indices, and the index of its material.
+#[repr(C)]
+pub struct IrysMeshDesc {
+    /// `vertex_count · 3` floats.
+    pub positions: *const f32,
+    /// `vertex_count · 3` floats, or null.
+    pub normals: *const f32,
+    /// Vertices.
+    pub vertex_count: usize,
+    /// `index_count` corners, 3 per triangle.
+    pub indices: *const u32,
+    /// Corners.
+    pub index_count: usize,
+    /// Into the materials array.
+    pub material: u32,
+}
+
+/// A PBR material for [`irys_scene_from_meshes`] (OpenPBR's base layer).
+#[repr(C)]
+pub struct IrysMaterialDesc {
+    /// Linear Rec.709 base colour.
+    pub base_color: [f32; 3],
+    /// 0 dielectric … 1 metal.
+    pub metallic: f32,
+    /// Specular roughness, 0 … 1.
+    pub roughness: f32,
+    /// Transmission weight, 0 … 1 (glass).
+    pub transmission: f32,
+}
+
+/// [`irys_scene_from_meshes`] flags: add a matte studio floor under the
+/// instances' lowest point, sized to their footprint.
+pub const IRYS_FLOOR: u32 = 1;
+
+fn xf_of(x: &[f32]) -> [[f32; 4]; 3] {
+    std::array::from_fn(|r| std::array::from_fn(|c| x[4 * r + c]))
+}
+
+fn apply(xf: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
+    std::array::from_fn(|r| xf[r][0] * p[0] + xf[r][1] * p[1] + xf[r][2] * p[2] + xf[r][3])
+}
+
+/// A studio: a soft sky over a darker ground hemisphere, and a sun high
+/// over the camera's left shoulder (world Z up).
+fn studio_lights(scene: &mut LookScene) {
+    let (w, h) = (64u32, 32u32);
+    let mut rgb = Vec::with_capacity((w * h) as usize);
+    for j in 0..h {
+        // v = acos(z) / π: row 0 is straight up.
+        let z = (std::f32::consts::PI * (j as f32 + 0.5) / h as f32).cos();
+        let sky = [0.50, 0.53, 0.58].map(|c: f32| c * (0.55 + 0.45 * z.max(0.0)));
+        let ground = [0.16f32, 0.16, 0.17];
+        let t = ((z + 0.05) / 0.1).clamp(0.0, 1.0);
+        let c: [f32; 3] = std::array::from_fn(|k| ground[k] + (sky[k] - ground[k]) * t);
+        for _ in 0..w {
+            rgb.push(c);
+        }
+    }
+    scene.env = Some(Equirect { size: (w, h), rgb });
+    let d = [0.45f64, 0.55, 0.70];
+    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    let radius = 0.06f64;
+    let irr = 1.5f64;
+    let rad = irr / (std::f64::consts::PI * radius.sin().powi(2));
+    scene.sun = Some(Sun { dir: d.map(|x| x / l), radius, radiance: [rad, rad * 0.97, rad * 0.92] });
+}
+
+/// Build a scene from the caller's own geometry: `n_meshes` meshes, their
+/// `n_materials` materials, and `n_instances` placements (`instance_mesh[k]`
+/// the mesh, `instance_xf[12k..12k+12]` object → world, row-major 3 × 4), at
+/// `width × height`, lit by a studio sky + sun. `flags` [`IRYS_FLOOR`] adds a
+/// floor. World units are the caller's; Z is up. Move placements later with
+/// [`irys_scene_set_transforms`] (TLAS only, no re-upload).
+///
+/// # Safety
+/// `c` from [`irys_context_create`]; every pointer valid for the counts given.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_from_meshes(
+    c: *const IrysContext,
+    meshes: *const IrysMeshDesc,
+    n_meshes: usize,
+    materials: *const IrysMaterialDesc,
+    n_materials: usize,
+    instance_mesh: *const u32,
+    instance_xf: *const f32,
+    n_instances: usize,
+    width: u32,
+    height: u32,
+    flags: u32,
+) -> *mut IrysScene {
+    let Some(c) = (unsafe { c.as_ref() }) else {
+        fail("null context");
+        return std::ptr::null_mut();
+    };
+    let r = (|| -> Result<IrysScene, String> {
+        if n_meshes == 0 || meshes.is_null() || n_materials == 0 || materials.is_null() {
+            return Err("no meshes or no materials".into());
+        }
+        if n_instances > 0 && (instance_mesh.is_null() || instance_xf.is_null()) {
+            return Err("null instance arrays".into());
+        }
+        let size = (width.max(1) as usize, height.max(1) as usize);
+        let mut scene = LookScene::spheres(Vec::new(), 1.0, size);
+        let mds = unsafe { std::slice::from_raw_parts(materials, n_materials) };
+        scene.materials = mds
+            .iter()
+            .enumerate()
+            .map(|(k, m)| {
+                Material::new(
+                    &format!("m{k}"),
+                    OpenPbr {
+                        base_color: m.base_color.map(|x| x.clamp(0.0, 1.0) as f64),
+                        base_metalness: m.metallic.clamp(0.0, 1.0) as f64,
+                        specular_roughness: m.roughness.clamp(0.02, 1.0) as f64,
+                        transmission_weight: m.transmission.clamp(0.0, 1.0) as f64,
+                        ..OpenPbr::default()
+                    },
+                )
+            })
+            .collect();
+        let descs = unsafe { std::slice::from_raw_parts(meshes, n_meshes) };
+        for (k, d) in descs.iter().enumerate() {
+            if d.positions.is_null() || d.indices.is_null() {
+                return Err(format!("mesh {k}: null positions or indices"));
+            }
+            if d.material as usize >= n_materials {
+                return Err(format!("mesh {k}: material {} of {n_materials}", d.material));
+            }
+            let p = unsafe { std::slice::from_raw_parts(d.positions, d.vertex_count * 3) };
+            let idx = unsafe { std::slice::from_raw_parts(d.indices, d.index_count) };
+            if let Some(&bad) = idx.iter().find(|&&i| i as usize >= d.vertex_count) {
+                return Err(format!("mesh {k}: index {bad} of {} vertices", d.vertex_count));
+            }
+            let normals = if d.normals.is_null() {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(d.normals, d.vertex_count * 3) }.chunks_exact(3).map(|n| [n[0], n[1], n[2]]).collect()
+            };
+            scene.meshes.push(Mesh {
+                positions: p.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
+                normals,
+                uvs: Vec::new(),
+                indices: idx[..idx.len() / 3 * 3].to_vec(),
+                material: d.material as usize,
+            });
+        }
+        let im = if n_instances > 0 { unsafe { std::slice::from_raw_parts(instance_mesh, n_instances) } } else { &[] };
+        let ix = if n_instances > 0 { unsafe { std::slice::from_raw_parts(instance_xf, n_instances * 12) } } else { &[] };
+        for k in 0..n_instances {
+            if im[k] as usize >= n_meshes {
+                return Err(format!("instance {k}: mesh {} of {n_meshes}", im[k]));
+            }
+            scene.instances.push(Instance { mesh: im[k] as usize, xf: xf_of(&ix[12 * k..12 * k + 12]), mask: mask::GEOMETRY });
+        }
+        studio_lights(&mut scene);
+        let mut fixed = Vec::new();
+        if flags & IRYS_FLOOR != 0 && !scene.instances.is_empty() {
+            let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
+            for i in &scene.instances {
+                for v in &scene.meshes[i.mesh].positions {
+                    let w = apply(&i.xf, *v);
+                    for a in 0..3 {
+                        lo[a] = lo[a].min(w[a]);
+                        hi[a] = hi[a].max(w[a]);
+                    }
+                }
+            }
+            let ext = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(hi[2] - lo[2]).max(1e-6);
+            let (cx, cy, r, z) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ext * 6.0, lo[2] - ext * 1e-4);
+            scene.materials.push(Material::new(
+                "floor",
+                OpenPbr { base_color: [0.30, 0.31, 0.33], specular_roughness: 0.6, ..OpenPbr::default() },
+            ));
+            scene.meshes.push(Mesh {
+                positions: vec![[cx - r, cy - r, z], [cx + r, cy - r, z], [cx + r, cy + r, z], [cx - r, cy + r, z]],
+                normals: vec![[0.0, 0.0, 1.0]; 4],
+                uvs: Vec::new(),
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: scene.materials.len() - 1,
+            });
+            let floor = Instance { mesh: scene.meshes.len() - 1, xf: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], mask: mask::GEOMETRY };
+            scene.instances.push(floor.clone());
+            fixed.push(floor);
+        }
+        let look = GpuLook::new(c.ctx, &scene).ok_or("no ray queries")?;
+        Ok(IrysScene::new(look, scene.camera, n_instances, fixed))
+    })();
+    match r {
+        Ok(s) => Box::into_raw(Box::new(s)),
+        Err(e) => {
+            fail(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Move the caller's placements: `n` transforms (12 floats each, row-major
+/// 3 × 4 object → world), in the order [`irys_scene_from_meshes`] got them.
+/// Rebuilds the TLAS only and restarts progressive accumulation.
+///
+/// # Safety
+/// `s` a live scene; `xf` holds `n · 12` floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_set_transforms(s: *mut IrysScene, xf: *const f32, n: usize) -> i32 {
+    let Some(s) = (unsafe { s.as_mut() }) else { return fail("null scene") };
+    if n != s.user_instances {
+        return fail(format!("{n} transforms for {} instances", s.user_instances));
+    }
+    if n > 0 && xf.is_null() {
+        return fail("null transforms");
+    }
+    let x = if n > 0 { unsafe { std::slice::from_raw_parts(xf, n * 12) } } else { &[] };
+    let mut inst: Vec<Instance> = s.look.instances()[..n].to_vec();
+    for (k, i) in inst.iter_mut().enumerate() {
+        i.xf = xf_of(&x[12 * k..12 * k + 12]);
+    }
+    inst.extend(s.fixed_instances.iter().cloned());
+    match s.look.set_instances(&inst) {
+        Ok(_) => {
+            s.accumulated = 0;
+            0
+        }
+        Err(e) => fail(e.to_string()),
+    }
+}
+
+/// Point the camera: `eye` looking at `target`, `up` roughly up, vertical
+/// field of view `vfov_deg`. Restarts progressive accumulation.
+///
+/// # Safety
+/// `s` a live scene; each vector 3 doubles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_set_look_at(s: *mut IrysScene, eye: *const f64, target: *const f64, up: *const f64, vfov_deg: f64) -> i32 {
+    let Some(s) = (unsafe { s.as_mut() }) else { return fail("null scene") };
+    if eye.is_null() || target.is_null() || up.is_null() {
+        return fail("null vector");
+    }
+    let rd = |p: *const f64| -> [f64; 3] { unsafe { [*p, *p.add(1), *p.add(2)] } };
+    let (e, t, u) = (rd(eye), rd(target), rd(up));
+    let sub = |a: [f64; 3], b: [f64; 3]| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let norm = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        if l < 1e-30 { None } else { Some(a.map(|x| x / l)) }
+    };
+    let Some(f) = norm(sub(t, e)) else { return fail("eye == target") };
+    let Some(r) = norm(cross(f, u)) else { return fail("up is parallel to the view") };
+    let up = cross(r, f);
+    s.camera = Camera { eye: e, forward: f, right: r, up, tan_half: (vfov_deg.clamp(1.0, 170.0).to_radians() / 2.0).tan() };
+    s.accumulated = 0;
+    0
+}
+
+/// Drop the accumulated samples (the next accumulate starts a fresh image).
+///
+/// # Safety
+/// `s` a live scene.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_reset(s: *mut IrysScene) -> i32 {
+    let Some(s) = (unsafe { s.as_mut() }) else { return fail("null scene") };
+    s.accumulated = 0;
+    0
+}
+
+/// Samples per pixel accumulated since the view last changed.
+///
+/// # Safety
+/// `s` null or a live scene.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_sample_count(s: *const IrysScene) -> u32 {
+    unsafe { s.as_ref() }.map_or(0, |s| s.accumulated)
 }
 
 /// Free a scene and its IOSurface wrappers (the surfaces are the caller's).
@@ -246,6 +535,10 @@ mod surface {
 }
 
 fn render(s: &mut IrysScene, key: usize, make: impl FnOnce(&GpuContext) -> Result<wgpu::Texture, String>, spp: u32) -> i32 {
+    render_into(s, key, make, spp, false)
+}
+
+fn render_into(s: &mut IrysScene, key: usize, make: impl FnOnce(&GpuContext) -> Result<wgpu::Texture, String>, spp: u32, progressive: bool) -> i32 {
     let ctx = s.look_ctx();
     if !s.targets.contains_key(&key) {
         match make(ctx) {
@@ -260,7 +553,15 @@ fn render(s: &mut IrysScene, key: usize, make: impl FnOnce(&GpuContext) -> Resul
         }
     }
     let (_, p) = &s.targets[&key];
-    p.render(&s.look, &s.camera, &Opts { spp: spp.max(1), ..Opts::default() });
+    let spp = spp.max(1);
+    if progressive {
+        let first = s.accumulated;
+        p.render_samples(&s.look, &s.camera, &Opts::default(), first, spp);
+        s.accumulated = first + spp;
+    } else {
+        p.render(&s.look, &s.camera, &Opts { spp, ..Opts::default() });
+        s.accumulated = 0;
+    }
     0
 }
 
@@ -285,6 +586,22 @@ pub unsafe extern "C" fn irys_scene_render_iosurface(s: *mut IrysScene, surface:
     let Some(sp) = NonNull::new(surface as *mut objc2_io_surface::IOSurfaceRef) else { return fail("null surface") };
     let r: &objc2_io_surface::IOSurfaceRef = unsafe { sp.as_ref() };
     render(s, surface as usize, |ctx| surface::texture(ctx, r), spp)
+}
+
+/// Progressive: add `spp` samples to the image accumulated since the view
+/// last changed and present the running mean into `surface`. Call once per
+/// display frame while the view holds still; [`irys_scene_sample_count`] says
+/// how far it has converged. A camera or transform change starts over.
+///
+/// # Safety
+/// As [`irys_scene_render_iosurface`].
+#[cfg(target_vendor = "apple")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_accumulate_iosurface(s: *mut IrysScene, surface: *const std::ffi::c_void, spp: u32) -> i32 {
+    let Some(s) = (unsafe { s.as_mut() }) else { return fail("null scene") };
+    let Some(sp) = NonNull::new(surface as *mut objc2_io_surface::IOSurfaceRef) else { return fail("null surface") };
+    let r: &objc2_io_surface::IOSurfaceRef = unsafe { sp.as_ref() };
+    render_into(s, surface as usize, |ctx| surface::texture(ctx, r), spp, true)
 }
 
 /// [`irys_scene_render_iosurface`] by global IOSurface id

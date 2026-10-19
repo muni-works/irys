@@ -14,16 +14,30 @@ impl GpuLook {
     /// every sample and chunk, each dispatch with its own ring slot
     /// (from `*slot` on). The accumulator holds the frame afterwards.
     pub(crate) fn encode_frame(&self, enc: &mut wgpu::CommandEncoder, cam: &Camera, o: &Opts, slot: &mut usize) {
+        self.encode_samples(enc, cam, o, 0, o.spp, slot);
+    }
+
+    /// Encode samples `first_sample .. first_sample + n` of `cam` into `enc`,
+    /// ADDING to the accumulators — cleared only when `first_sample` is 0.
+    /// Progressive refinement: call with 0, n, 2n, … while the view holds
+    /// still; the accumulator then holds the sum of every sample so far
+    /// (divide by the total to present). Sample indices seed the sampler, so
+    /// consecutive calls draw independent samples, the same ones a single
+    /// frame of the total count would.
+    pub(crate) fn encode_samples(&self, enc: &mut wgpu::CommandEncoder, cam: &Camera, o: &Opts, first_sample: u32, n: u32, slot: &mut usize) {
         let pixels = self.pixels();
         let chunk = super::scene_gpu::CHUNK;
         let k = o.regen.max(1);
-        assert!(*slot + o.spp.div_ceil(k) as usize * pixels.div_ceil(chunk) <= RING, "more dispatches than the ring holds");
-        enc.clear_buffer(self.accum_buf(), 0, None);
-        enc.clear_buffer(self.spec_buf(), 0, None);
+        assert!(*slot + n.div_ceil(k) as usize * pixels.div_ceil(chunk) <= RING, "more dispatches than the ring holds");
+        if first_sample == 0 {
+            enc.clear_buffer(self.accum_buf(), 0, None);
+            enc.clear_buffer(self.spec_buf(), 0, None);
+        }
+        let end = first_sample + n;
         // render()'s schedule (k samples per dispatch, path regeneration),
         // without guiding: a guide is rebuilt between dispatches.
-        for s in (0..o.spp).step_by(k as usize) {
-            let ns = k.min(o.spp - s);
+        for s in (first_sample..end).step_by(k as usize) {
+            let ns = k.min(end - s);
             for first in (0..pixels).step_by(chunk) {
                 let n = (pixels - first).min(chunk);
                 let p = self.params_bytes(cam, o, s, ns, first as u32);
