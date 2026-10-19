@@ -109,6 +109,8 @@ fn main() {
         samp: irys_diff::look::scene_gpu::samp::ALL,
         regen: 16,
         guide: 0.0,
+        transparent_bg: false,
+        exposure: 1.0,
     };
     let exposure: f32 = opt("--exposure").map_or(1.0, |s| s.parse().unwrap());
     let t0 = std::time::Instant::now();

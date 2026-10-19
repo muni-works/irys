@@ -1773,9 +1773,15 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
         var msk = M_GEOMETRY | M_LIGHT;
         var bounce = 0u;
         var passes = 0u;
+        // Coverage: 1 unless the camera ray itself left the scene with a
+        // transparent background (right.w), summed per path into accum.w so
+        // a caller can composite the frame over something else.
+        var cov = 1.0;
+        var cov_acc = 0.0;
         loop {
             if (!alive) {
                 if (started) {
+                    cov_acc = cov_acc + cov;
                     // A guard, not a clamp: a path whose radiance is beyond
                     // anything the scene can emit (1e9; the brightest pixel
                     // of a converged pavilion is ~170) came from a vanishing
@@ -1829,6 +1835,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                 bounce = 0u;
                 passes = 0u;
                 iter = 0u;
+                cov = 1.0;
             }
             let s = trace_ray(ro, rd, msk);
             // M1: splats on each path's camera segment (iter 0 of a path,
@@ -1851,6 +1858,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                 if (g.trans <= 0.0) { alive = false; continue; }
             }
             if (!s.ok) {
+                if (iter == 1u && P.right.w > 0.5) { cov = 0.0; alive = false; continue; }
                 let e = sky(rd);
                 var wm = 1.0;
                 if (prev_pdf > 0.0 && !prof_on(PF_BSDF_ONLY)) { wm = mis(prev_pdf, e.w); }
@@ -2121,7 +2129,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
             ro = select(xo_dn, xo_up, above);
             rd = wi_w;
         }
-        accum[px] = accum[px] + vec4<f32>(acc, 0.0);
+        accum[px] = accum[px] + vec4<f32>(acc, cov_acc);
     }
     if (pstats) {
         atomicAdd(&stats[3u], st_cand);

@@ -24,8 +24,14 @@ fn enc(c: f32) -> f32 {
 @compute @workgroup_size(8, 8)
 fn present(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= Q.size.x || gid.y >= Q.size.y) { return; }
-    let a = accum[gid.y * Q.size.x + gid.x].xyz * Q.scale.x;
-    textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(enc(a.x), enc(a.y), enc(a.z), 1.0));
+    let v = accum[gid.y * Q.size.x + gid.x] * Q.scale.x;
+    // scale.y: transparent background — alpha is the coverage, and the
+    // colour (already premultiplied by it: missed samples added nothing) is
+    // encoded straight and re-premultiplied. scale.z: exposure.
+    var alpha = 1.0;
+    if (Q.scale.y > 0.5) { alpha = clamp(v.w, 0.0, 1.0); }
+    let c = v.xyz * Q.scale.z / max(alpha, 1e-4);
+    textureStore(dst, vec2<i32>(gid.xy), vec4<f32>(vec3<f32>(enc(c.x), enc(c.y), enc(c.z)) * alpha, alpha));
 }
 "#;
 
@@ -90,7 +96,8 @@ impl Present {
         let t0 = std::time::Instant::now();
         let (dev, q) = (&self.ctx.device, &self.ctx.queue);
         let total = (first_sample + n).max(1);
-        let p: [u32; 8] = [self.size.0 as u32, self.size.1 as u32, 0, 0, (1.0 / total as f32).to_bits(), 0, 0, 0];
+        let transparent: f32 = if o.transparent_bg { 1.0 } else { 0.0 };
+        let p: [u32; 8] = [self.size.0 as u32, self.size.1 as u32, 0, 0, (1.0 / total as f32).to_bits(), transparent.to_bits(), o.exposure.max(0.0).to_bits(), 0];
         q.write_buffer(&self.params, 0, bytemuck::cast_slice(&p));
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         let mut slot = 0;

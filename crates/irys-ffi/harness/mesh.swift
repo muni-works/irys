@@ -21,7 +21,7 @@ let scene: OpaquePointer? = p.withUnsafeBufferPointer { pp in idx.withUnsafeBuff
                   IrysMeshDesc(positions: pp.baseAddress, normals: nil, vertex_count: 8, indices: ip.baseAddress, index_count: idx.count, material: 1)]
     let im: [UInt32] = [0, 1]
     let ix = xf(-1.6, 0, 0) + xf(0.6, 0, 0)
-    return irys_scene_from_meshes(ctx, &meshes, 2, &mats, 2, im, ix, 2, UInt32(w), UInt32(h), IRYS_FLOOR)
+    return irys_scene_from_meshes(ctx, &meshes, 2, &mats, 2, im, ix, 2, UInt32(w), UInt32(h), IRYS_FLOOR, nil)
 }}
 guard let scene else { print("from_meshes: \(String(cString: irys_last_error()))"); exit(1) }
 let eye: [Double] = [3.5, -5.0, 3.0], target: [Double] = [0, 0.5, 0.5], up: [Double] = [0, 0, 1]
@@ -64,3 +64,17 @@ print(String(format: "set_transforms %.1f ms, samples now %d", Date().timeInterv
 for _ in 0..<16 { _ = irys_scene_accumulate_iosurface(scene, sp, 8) }
 print("after move: samples \(irys_scene_sample_count(scene))")
 save("mesh_b")
+
+// Transparent background (compositing): misses carry alpha 0.
+// look up a little so the sky is in frame (the floor runs to the horizon)
+_ = irys_scene_set_look_at(scene, [3.5, -5.0, 0.6], [0, 0.5, 1.6], up, 40)
+guard irys_scene_set_render_options(scene, 1, 1.0, 0) == 0 else { print("options: \(String(cString: irys_last_error()))"); exit(1) }
+for _ in 0..<16 { _ = irys_scene_accumulate_iosurface(scene, sp, 8) }
+do {
+    surface.lock(options: .readOnly, seed: nil); defer { surface.unlock(options: .readOnly, seed: nil) }
+    let b = surface.baseAddress.assumingMemoryBound(to: UInt8.self)
+    var clear = 0, solid = 0
+    for y in 0..<h { for x in 0..<w { let a = b[y * surface.bytesPerRow + 4 * x + 3]; if a == 0 { clear += 1 } else if a == 255 { solid += 1 } } }
+    save("mesh_c")
+    print("transparent: \(clear) clear px, \(solid) opaque px of \(w * h)")
+}

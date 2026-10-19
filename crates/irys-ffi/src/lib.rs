@@ -64,6 +64,8 @@ pub struct IrysScene {
     user_instances: usize,
     /// The scene's own trailing placements.
     fixed_instances: Vec<Instance>,
+    /// Render options ([`irys_scene_set_render_options`]).
+    opts: Opts,
 }
 
 /// The process's GPU (shared by every context); null without one, or
@@ -160,7 +162,7 @@ pub unsafe extern "C" fn irys_scene_load(
 
 impl IrysScene {
     fn new(look: GpuLook, camera: Camera, user_instances: usize, fixed_instances: Vec<Instance>) -> Self {
-        IrysScene { look, camera, targets: HashMap::new(), accumulated: 0, user_instances, fixed_instances }
+        IrysScene { look, camera, targets: HashMap::new(), accumulated: 0, user_instances, fixed_instances, opts: Opts::default() }
     }
 }
 
@@ -196,6 +198,32 @@ pub struct IrysMaterialDesc {
     pub transmission: f32,
 }
 
+/// Studio lighting for [`irys_scene_from_meshes`] (null: these defaults).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IrysLighting {
+    /// Sky brightness multiplier (1: default studio).
+    pub sky: f32,
+    /// Sun irradiance multiplier (1: default; 0: no sun).
+    pub sun: f32,
+    /// Sun direction: azimuth (degrees, CCW from +X) and elevation above
+    /// the horizon (degrees). World Z is up.
+    pub sun_azimuth_deg: f32,
+    /// See `sun_azimuth_deg`.
+    pub sun_elevation_deg: f32,
+    /// Sun angular radius, degrees (shadow softness).
+    pub sun_size_deg: f32,
+    /// Floor albedo, 0 … 1 (with [`IRYS_FLOOR`]).
+    pub floor_albedo: f32,
+}
+
+impl Default for IrysLighting {
+    fn default() -> Self {
+        // dir (0.45, 0.55, 0.70): az ≈ 50.7°, el ≈ 44.4°
+        IrysLighting { sky: 1.0, sun: 1.0, sun_azimuth_deg: 50.7, sun_elevation_deg: 44.4, sun_size_deg: 3.4, floor_albedo: 0.31 }
+    }
+}
+
 /// [`irys_scene_from_meshes`] flags: add a matte studio floor under the
 /// instances' lowest point, sized to their footprint.
 pub const IRYS_FLOOR: u32 = 1;
@@ -210,34 +238,38 @@ fn apply(xf: &[[f32; 4]; 3], p: [f32; 3]) -> [f32; 3] {
 
 /// A studio: a soft sky over a darker ground hemisphere, and a sun high
 /// over the camera's left shoulder (world Z up).
-fn studio_lights(scene: &mut LookScene) {
+fn studio_lights(scene: &mut LookScene, l: &IrysLighting) {
     let (w, h) = (64u32, 32u32);
     let mut rgb = Vec::with_capacity((w * h) as usize);
+    let k = l.sky.max(0.0);
     for j in 0..h {
         // v = acos(z) / π: row 0 is straight up.
         let z = (std::f32::consts::PI * (j as f32 + 0.5) / h as f32).cos();
         let sky = [0.50, 0.53, 0.58].map(|c: f32| c * (0.55 + 0.45 * z.max(0.0)));
         let ground = [0.16f32, 0.16, 0.17];
         let t = ((z + 0.05) / 0.1).clamp(0.0, 1.0);
-        let c: [f32; 3] = std::array::from_fn(|k| ground[k] + (sky[k] - ground[k]) * t);
+        let c: [f32; 3] = std::array::from_fn(|i| (ground[i] + (sky[i] - ground[i]) * t) * k);
         for _ in 0..w {
             rgb.push(c);
         }
     }
     scene.env = Some(Equirect { size: (w, h), rgb });
-    let d = [0.45f64, 0.55, 0.70];
-    let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    let radius = 0.06f64;
-    let irr = 1.5f64;
-    let rad = irr / (std::f64::consts::PI * radius.sin().powi(2));
-    scene.sun = Some(Sun { dir: d.map(|x| x / l), radius, radiance: [rad, rad * 0.97, rad * 0.92] });
+    if l.sun > 0.0 {
+        let (az, el) = ((l.sun_azimuth_deg as f64).to_radians(), (l.sun_elevation_deg.clamp(-89.0, 89.0) as f64).to_radians());
+        let d = [el.cos() * az.cos(), el.cos() * az.sin(), el.sin()];
+        let radius = (l.sun_size_deg.clamp(0.1, 30.0) as f64).to_radians();
+        let rad = 1.5 * l.sun as f64 / (std::f64::consts::PI * radius.sin().powi(2));
+        scene.sun = Some(Sun { dir: d, radius, radiance: [rad, rad * 0.97, rad * 0.92] });
+    } else {
+        scene.sun = None;
+    }
 }
 
 /// Build a scene from the caller's own geometry: `n_meshes` meshes, their
 /// `n_materials` materials, and `n_instances` placements (`instance_mesh[k]`
 /// the mesh, `instance_xf[12k..12k+12]` object → world, row-major 3 × 4), at
-/// `width × height`, lit by a studio sky + sun. `flags` [`IRYS_FLOOR`] adds a
-/// floor. World units are the caller's; Z is up. Move placements later with
+/// `width × height`, lit by a studio sky + sun (`lighting`, null for the
+/// defaults). `flags` [`IRYS_FLOOR`] adds a floor. World units are the caller's; Z is up. Move placements later with
 /// [`irys_scene_set_transforms`] (TLAS only, no re-upload).
 ///
 /// # Safety
@@ -255,6 +287,7 @@ pub unsafe extern "C" fn irys_scene_from_meshes(
     width: u32,
     height: u32,
     flags: u32,
+    lighting: *const IrysLighting,
 ) -> *mut IrysScene {
     let Some(c) = (unsafe { c.as_ref() }) else {
         fail("null context");
@@ -320,7 +353,8 @@ pub unsafe extern "C" fn irys_scene_from_meshes(
             }
             scene.instances.push(Instance { mesh: im[k] as usize, xf: xf_of(&ix[12 * k..12 * k + 12]), mask: mask::GEOMETRY });
         }
-        studio_lights(&mut scene);
+        let light = unsafe { lighting.as_ref() }.copied().unwrap_or_default();
+        studio_lights(&mut scene, &light);
         let mut fixed = Vec::new();
         if flags & IRYS_FLOOR != 0 && !scene.instances.is_empty() {
             let (mut lo, mut hi) = ([f32::MAX; 3], [f32::MIN; 3]);
@@ -337,7 +371,7 @@ pub unsafe extern "C" fn irys_scene_from_meshes(
             let (cx, cy, r, z) = ((lo[0] + hi[0]) / 2.0, (lo[1] + hi[1]) / 2.0, ext * 60.0, lo[2] - ext * 1e-4);
             scene.materials.push(Material::new(
                 "floor",
-                OpenPbr { base_color: [0.30, 0.31, 0.33], specular_roughness: 0.6, ..OpenPbr::default() },
+                OpenPbr { base_color: [light.floor_albedo.clamp(0.0, 1.0) as f64; 3], specular_roughness: 0.6, ..OpenPbr::default() },
             ));
             scene.meshes.push(Mesh {
                 positions: vec![[cx - r, cy - r, z], [cx + r, cy - r, z], [cx + r, cy + r, z], [cx - r, cy + r, z]],
@@ -415,6 +449,25 @@ pub unsafe extern "C" fn irys_scene_set_look_at(s: *mut IrysScene, eye: *const f
     let Some(r) = norm(cross(f, u)) else { return fail("up is parallel to the view") };
     let up = cross(r, f);
     s.camera = Camera { eye: e, forward: f, right: r, up, tan_half: (vfov_deg.clamp(1.0, 170.0).to_radians() / 2.0).tan() };
+    s.accumulated = 0;
+    0
+}
+
+/// Render options: `transparent` — camera rays that miss show nothing and
+/// the presented alpha is coverage (composite over a desktop); `exposure`
+/// multiplies the image; `max_bounces` caps path length (0: keep). Restarts
+/// progressive accumulation.
+///
+/// # Safety
+/// `s` a live scene.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn irys_scene_set_render_options(s: *mut IrysScene, transparent: u32, exposure: f32, max_bounces: u32) -> i32 {
+    let Some(s) = (unsafe { s.as_mut() }) else { return fail("null scene") };
+    s.opts.transparent_bg = transparent != 0;
+    s.opts.exposure = if exposure.is_finite() { exposure.max(0.0) } else { 1.0 };
+    if max_bounces > 0 {
+        s.opts.max_bounces = max_bounces.min(64);
+    }
     s.accumulated = 0;
     0
 }
@@ -556,10 +609,10 @@ fn render_into(s: &mut IrysScene, key: usize, make: impl FnOnce(&GpuContext) -> 
     let spp = spp.max(1);
     if progressive {
         let first = s.accumulated;
-        p.render_samples(&s.look, &s.camera, &Opts::default(), first, spp);
+        p.render_samples(&s.look, &s.camera, &s.opts, first, spp);
         s.accumulated = first + spp;
     } else {
-        p.render(&s.look, &s.camera, &Opts { spp, ..Opts::default() });
+        p.render(&s.look, &s.camera, &Opts { spp, ..s.opts.clone() });
         s.accumulated = 0;
     }
     0

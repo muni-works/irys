@@ -129,6 +129,12 @@ pub struct Opts {
     /// Off for frames under [`GUIDE_MIN_SPP`]: a guide trained on fewer
     /// than 64 samples a pixel made more fireflies than it removed.
     pub guide: f32,
+    /// Camera rays that miss see nothing (radiance 0, coverage 0 in the
+    /// accumulator's alpha) instead of the sky: a frame to composite over
+    /// something else. Light from the sky still reaches the scene.
+    pub transparent_bg: bool,
+    /// Exposure multiplier applied when presenting ([`super::present`]).
+    pub exposure: f32,
 }
 
 /// The fewest samples per pixel a frame needs for [`Opts::guide`] to act.
@@ -151,7 +157,7 @@ pub mod samp {
 
 impl Default for Opts {
     fn default() -> Self {
-        Self { spp: 16, max_bounces: 7, rr_from: u32::MAX, clamp: 0.0, seed: 1, debug: 0, per_lane: false, prof: 0, samp: samp::ALL, regen: 16, guide: 0.0 }
+        Self { spp: 16, max_bounces: 7, rr_from: u32::MAX, clamp: 0.0, seed: 1, debug: 0, per_lane: false, prof: 0, samp: samp::ALL, regen: 16, guide: 0.0, transparent_bg: false, exposure: 1.0 }
     }
 }
 
@@ -871,7 +877,7 @@ impl GpuLook {
             flags,
             eye: v(cam.eye, cam.tan_half as f32),
             fwd: v(cam.forward, o.clamp),
-            right: v(cam.right, 0.0),
+            right: v(cam.right, if o.transparent_bg { 1.0 } else { 0.0 }),
             up: v(cam.up, if o.per_lane { 1.0 } else { 0.0 }),
             resp: [norm[0] as f32 * per, norm[1] as f32 * per, norm[2] as f32 * per, 0.0],
             sun_dir: self.sun.0,
