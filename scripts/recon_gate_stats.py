@@ -16,7 +16,7 @@ per part), `OUT-dims.csv` (one row per recovered dimension, with σ) and
 - seconds per part;
 - σ calibration: coverage of |error| ≤ kσ at k = 1, 2 for the judge's σ;
   a scale c fitted on the even seeds (the 68.27th percentile of |e|/σ) and
-  a scale-plus-floor σ' = √((cσ)² + b²) fitted the same way, both validated
+  a scale-plus-floor σ' = √((cσ)² + b²) fitted by maximum likelihood, both validated
   on the odd seeds. Standard library only.
 """
 
@@ -46,6 +46,10 @@ def wilson(k, n):
 def fmt_rate(k, n):
     p, lo, hi = wilson(k, n)
     return f"{k}/{n} = {100 * p:.0f}% [{100 * lo:.0f}, {100 * hi:.0f}]"
+
+
+def num(x):
+    return "" if x is None or (isinstance(x, float) and not math.isfinite(x)) else f"{x:.3f}"
 
 
 def quantile(xs, q):
@@ -129,23 +133,43 @@ def fit_scale(pairs):
 
 
 def fit_scale_floor(pairs):
-    """σ' = √((cσ)² + b²): b on a grid, c the 68.27th percentile of
-    |e| / √(σ² + (b/c)²)... solved by alternating, then (c, b) picked to put
-    68.27% inside 1σ' and as near 95.45% inside 2σ' as the grid allows."""
+    """σ' = √((cσ)² + b²) by maximum likelihood: each error e ~ N(0, σ'²),
+    a log grid over c and b refined twice around the best."""
+    def nll(c, b):
+        return sum(math.log(v) + e * e / v for e, s in pairs for v in [(c * s) ** 2 + b * b + 1e-12])
+    cs = [10 ** (k / 20) for k in range(-40, 61)]
+    bs = [0.0] + [10 ** (k / 20) for k in range(-80, 1)]
+    best = min(((nll(c, b), c, b) for c in cs for b in bs))
+    for _ in range(2):
+        _, c0, b0 = best
+        cs = [c0 * 10 ** (k / 200) for k in range(-10, 11)]
+        bs = [max(0.0, b0 * 10 ** (k / 200)) for k in range(-10, 11)] if b0 > 0 else [0.0]
+        best = min(((nll(c, b), c, b) for c in cs for b in bs))
+    return best[1], best[2]
+
+
+def fit_class_floor(rows):
+    """σ' = √((cσ)² + b_k²), b_k per parameter class k: for each c on a grid,
+    each b_k puts 68.27% of class k's errors inside 1σ'; c is the grid value
+    whose 1σ' and 2σ' coverage (all classes) miss 68.27% and 95.45% least.
+    `rows` are (class, |e|, σ)."""
+    classes = sorted({k for k, _, _ in rows})
     best = None
-    for b in [i * 0.005 for i in range(0, 101)]:
-        # For fixed b, c from bisection so that 1σ' coverage is P1.
-        lo, hi = 1e-3, 1e5
-        for _ in range(80):
-            c = math.sqrt(lo * hi)
-            cov = sum(1 for e, s in pairs if e <= math.hypot(c * s, b)) / len(pairs)
-            if cov < P1:
-                lo = c
-            else:
-                hi = c
-        c = hi
-        cov2 = sum(1 for e, s in pairs if e <= 2 * math.hypot(c * s, b)) / len(pairs)
-        cost = abs(cov2 - P2)
+    for c in [i * 0.5 for i in range(0, 41)]:
+        b = {}
+        for k in classes:
+            P = [(e, s) for kk, e, s in rows if kk == k]
+            lo, hi = 0.0, 20.0
+            for _ in range(60):
+                m = (lo + hi) / 2
+                if sum(e <= math.hypot(c * s, m) for e, s in P) / len(P) < P1:
+                    lo = m
+                else:
+                    hi = m
+            b[k] = hi
+        c1 = sum(e <= math.hypot(c * s, b[k]) for k, e, s in rows) / len(rows)
+        c2 = sum(e <= 2 * math.hypot(c * s, b[k]) for k, e, s in rows) / len(rows)
+        cost = abs(c1 - P1) + abs(c2 - P2)
         if best is None or cost < best[0] - 1e-12:
             best = (cost, c, b)
     return best[1], best[2]
@@ -286,6 +310,19 @@ def main():
     Aparts = sorted({s for s, _ in pairs if s % 2 == 0})
     c = fit_scale(A)
     cf, bf = fit_scale_floor(A)
+    Ac = [(param_class(d["name"]), d["err"], d["sigma"]) for s_, d in pairs if s_ % 2 == 0]
+    Bc = [(param_class(d["name"]), d["err"], d["sigma"]) for s_, d in pairs if s_ % 2 == 1]
+    cc, bk = fit_class_floor(Ac)
+    fk = lambda k, s: math.hypot(cc * s, bk.get(k, max(bk.values())))
+    # The 95% multiplier each model needs on the fitting split (the errors
+    # are heavier-tailed than a Gaussian, so 2σ' is not 95%).
+    k95_scaled = quantile([e / (c * s) for e, s in A], 0.95)
+    k95_class = quantile([e / fk(k, s) for k, e, s in Ac], 0.95)
+    rank = lambda x: {v: i for i, v in enumerate(sorted(range(len(x)), key=lambda i: x[i]))}
+    ea, sa = [e for e, _ in A + B], [s for _, s in A + B]
+    re_, rs_ = rank(ea), rank(sa)
+    mm_ = (len(ea) - 1) / 2
+    spearman = sum((re_[i] - mm_) * (rs_[i] - mm_) for i in range(len(ea))) / sum((re_[i] - mm_) ** 2 for i in range(len(ea)))
     # Bootstrap the scale over parts of the fitting split.
     rng = random.Random(1)
     byp = defaultdict(list)
@@ -300,7 +337,10 @@ def main():
         "n_dims": {"fit (even seeds)": len(A), "validate (odd seeds)": len(B)},
         "median_ratio_err_over_sigma": quantile([e / s for e, s in A + B], 0.5),
         "scale": {"c": c, "c_95": [quantile(boots, 0.025), quantile(boots, 0.975)]},
-        "scale_floor": {"c": cf, "b_mm": bf},
+        "scale_floor_ml": {"c": cf, "b_mm": bf},
+        "class_floor": {"c": cc, "b_mm": bk, "k95": k95_class},
+        "scale_k95": k95_scaled,
+        "spearman_err_sigma": spearman,
         "coverage": {},
     }
     md.append("\n## σ calibration\n")
@@ -309,12 +349,12 @@ def main():
         f"(√ of F⁻¹'s diagonal, with v1's correlated-residual scaling of σ_n already in). "
         f"Fit on the even seeds ({len(A)} dimensions), validated on the odd ({len(B)}).\n"
     )
-    md.append(f"Median |error| / σ: {cal['median_ratio_err_over_sigma']:.1f}.\n")
+    md.append(f"Median |error| / σ: {cal['median_ratio_err_over_sigma']:.1f}. Spearman rank correlation of |error| with σ: {spearman:+.2f}.\n")
     md.append("| σ | split | n | within 1σ | within 2σ |\n|---|---|---|---|---|")
     models = {
         "judge (raw)": lambda s: s,
         f"scaled, c = {c:.1f}": lambda s: c * s,
-        f"scaled + floor, c = {cf:.1f}, b = {bf:.3f} mm": lambda s: math.hypot(cf * s, bf),
+        f"scaled + floor (Gaussian ML), c = {cf:.1f}, b = {bf:.3f} mm": lambda s: math.hypot(cf * s, bf),
     }
     for mname, f in models.items():
         cal["coverage"][mname] = {}
@@ -322,11 +362,25 @@ def main():
             n, k1, k2 = coverage(ps, f)
             cal["coverage"][mname][sname] = {"n": n, "k1": k1, "k2": k2, "p1": k1 / n if n else None, "p2": k2 / n if n else None}
             md.append(f"| {mname} | {sname} | {n} | {fmt_rate(k1, n)} | {fmt_rate(k2, n)} |")
+    cal["coverage"]["class floor"] = {}
+    for sname, ps in (("fit", Ac), ("validate", Bc)):
+        n = len(ps)
+        k1 = sum(e <= fk(k, s) for k, e, s in ps)
+        k2 = sum(e <= 2 * fk(k, s) for k, e, s in ps)
+        k9 = sum(e <= k95_class * fk(k, s) for k, e, s in ps)
+        cal["coverage"]["class floor"][sname] = {"n": n, "k1": k1, "k2": k2, "k95": k9}
+        md.append(f"| per-class floor, c = {cc:.1f} | {sname} | {n} | {fmt_rate(k1, n)} | {fmt_rate(k2, n)} |")
+    md.append("\nPer-class floors b (mm): " + ", ".join(f"{k} {v:.3f}" for k, v in bk.items()) + ".")
+    for sname, ps in (("fit", Ac), ("validate", Bc)):
+        n = len(ps)
+        k9 = sum(e <= k95_class * fk(k, s) for k, e, s in ps)
+        k9s = sum(e <= k95_scaled * c * s for _, e, s in ps)
+        md.append(f"95% intervals with the fitted multiplier ({sname}): scaled ±{k95_scaled:.2f}σ' {fmt_rate(k9s, n)}; per-class ±{k95_class:.2f}σ' {fmt_rate(k9, n)}.")
     md.append(f"\nTarget: 68% and 95%. Scale c bootstrap 95% over fitting parts: [{cal['scale']['c_95'][0]:.1f}, {cal['scale']['c_95'][1]:.1f}].")
     md.append("Dimensions of one part share a fit, so the intervals on coverage are narrower than the evidence; read them as per-dimension rates.")
     # Per parameter class on the validation split, after each correction.
     md.append("\nValidation coverage at 1σ / 2σ by parameter (corrected σ):\n")
-    md.append("| parameter | n | scaled | scaled + floor |\n|---|---|---|---|")
+    md.append("| parameter | n | scaled | per-class floor |\n|---|---|---|---|")
     byc = defaultdict(list)
     for s, d in pairs:
         if s % 2 == 1:
@@ -334,8 +388,8 @@ def main():
     cal["validate_by_param"] = {}
     for k, ps in sorted(byc.items()):
         n, a1, a2 = coverage(ps, lambda s: c * s)
-        _, b1, b2 = coverage(ps, lambda s: math.hypot(cf * s, bf))
-        cal["validate_by_param"][k] = {"n": n, "scaled": [a1 / n, a2 / n], "scaled_floor": [b1 / n, b2 / n]}
+        _, b1, b2 = coverage(ps, lambda s, k=k: fk(k, s))
+        cal["validate_by_param"][k] = {"n": n, "scaled": [a1 / n, a2 / n], "class_floor": [b1 / n, b2 / n]}
         md.append(f"| {k} | {n} | {100 * a1 / n:.0f}% / {100 * a2 / n:.0f}% | {100 * b1 / n:.0f}% / {100 * b2 / n:.0f}% |")
     R["calibration"] = cal
 
@@ -346,15 +400,15 @@ def main():
         w.writerow(["set", "seed", "ood_kind", "topology_ok", "max_error_mm", "pass_05", "pass_1", "seconds", "focal_err_pct", "tag_rms_px", "truth", "recovered"])
         for name in ("in-grammar", "out-of-grammar"):
             for p in sets.get(name, []):
-                w.writerow([name, p["seed"], p.get("ood") or "", int(p["topology_ok"]), "" if p["max_error_mm"] is None else f"{p['max_error_mm']:.4f}", int(p["pass_05"]), int(p["pass_1"]), f"{p['seconds']:.1f}", f"{p['focal_err_pct']:.3f}", f"{p['tag_rms_px']:.3f}", p["truth"].replace("\n", "; "), p["recovered"].replace("\n", "; ")])
+                w.writerow([name, p["seed"], p.get("ood") or "", int(p["topology_ok"]), "" if p["max_error_mm"] is None else f"{p['max_error_mm']:.4f}", int(p["pass_05"]), int(p["pass_1"]), f"{p['seconds']:.1f}", num(p['focal_err_pct']), num(p['tag_rms_px']), p["truth"].replace("\n", "; "), p["recovered"].replace("\n", "; ")])
     with open(out + "-dims.csv", "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["set", "seed", "split", "name", "kind", "param", "err_mm", "signed_mm", "sigma_mm", "sigma_scaled_mm", "sigma_scaled_floor_mm"])
+        w.writerow(["set", "seed", "split", "name", "kind", "param", "err_mm", "signed_mm", "sigma_mm", "sigma_scaled_mm", "sigma_class_floor_mm"])
         for name in ("in-grammar", "out-of-grammar"):
             for p in sets.get(name, []):
                 for d in p.get("dims", []):
                     s = d.get("sigma")
-                    w.writerow([name, p["seed"], "fit" if p["seed"] % 2 == 0 else "validate", d["name"], d["kind"], param_class(d["name"]), f"{d['err']:.4f}", f"{d['signed']:.4f}", "" if s is None else f"{s:.5f}", "" if s is None else f"{c * s:.4f}", "" if s is None else f"{math.hypot(cf * s, bf):.4f}"])
+                    w.writerow([name, p["seed"], "fit" if p["seed"] % 2 == 0 else "validate", d["name"], d["kind"], param_class(d["name"]), f"{d['err']:.4f}", f"{d['signed']:.4f}", "" if s is None else f"{s:.5f}", "" if s is None else f"{c * s:.4f}", "" if s is None else f"{fk(param_class(d['name']), s):.4f}"])
     with open(out + "-cdf.csv", "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["set", "worst_error_mm", "fraction"])

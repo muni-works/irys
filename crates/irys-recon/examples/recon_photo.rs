@@ -112,10 +112,10 @@ fn main() {
     }
     let _ = writeln!(
         md,
-        "\nσ are calibrated: the Fisher information's (Cramér–Rao, robust noise scale {:.4} at full resolution) σ_F, as √(({:.1} σ_F)² + ({:.3} mm)²), fitted and validated on the 124-part synthetic gate (docs/recon-v1-gate100-report.md).",
-        v.sigma.1,
+        "\nσ are calibrated: {:.1}× the Fisher information's σ_F (Cramér–Rao, robust noise scale {:.4} at full resolution), fitted and validated on the 124-part synthetic gate (docs/recon-v1-gate100-report.md). A 95% interval is ±{:.2}σ (the errors are heavier-tailed than a Gaussian); the plate height runs about 0.18 mm low.",
         v1::SIGMA_SCALE,
-        v1::SIGMA_FLOOR_MM
+        v.sigma.1,
+        v1::SIGMA_K95
     );
     std::fs::write(out.join("report.md"), &md).unwrap();
     let json = serde_json::json!({

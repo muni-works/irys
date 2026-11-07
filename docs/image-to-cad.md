@@ -965,3 +965,39 @@ pay for a new object.
    (cosine 0.02–0.4) because most of a wall's edges are off-screen or
    hidden; forward differences for those, or treating the wall as a plane
    fit rather than an object.
+
+## recon v1: the synthetic gate at 124 parts (2026-11-07)
+
+The 3-view, no-FD, AO-edge gate, grown from 20 parts to 100 in-grammar and 24
+out-of-grammar ([report](recon-v1-gate100-report.md), with CSVs for plots).
+Rates have Wilson 95% intervals.
+
+| set | ≤ 0.5 mm | ≤ 1 mm | topology |
+|---|---|---|---|
+| in grammar (100) | 40% [31, 50] | 52% [42, 62] | 60% [50, 69] |
+| out of grammar (24) | 21% [9, 40] | 38% [21, 57] | 42% [24, 61] |
+
+- **The earlier gate was a favourable draw.** The first 20 seeds reproduce
+  the earlier 15/20 exactly; the next 80 score 37/80.
+- **Topology is the failure; measurement holds.** Given the right topology,
+  87% [77, 93] of parts are within 1 mm. Hole↔counterbore confusion is the
+  commonest topology error, at 19 of 54 failures. Four parts fail before
+  recon because the tag detector finds no tag in one photo.
+- **Out of grammar, by kind.** Off-grid dimensions are fine (3/4 within
+  1 mm, 4/4 topology). Keyholes fail every time; 3 of the 4 are read as
+  a slot. Edge holes and thick plates pass 1 of 4.
+- **Bias.** The plate height comes back 0.18 mm low on average (91% of
+  parts). Slot length is the worst dimension, with a median error of
+  0.30 mm and up to 8 mm.
+
+**σ.** The Fisher σ are optimistic by a median 6× and uninformative about
+which dimension is wrong (Spearman ρ −0.15 with |error|). One scale,
+c = 17.8 (bootstrap 12.7–21.8), was fitted on the even seeds. On the odd
+seeds it covers 68% at 1σ′, and the 95% interval ±6.72σ′ covers 96%.
+`recon_photo` reports σ′ (`v1::SIGMA_SCALE`). Neither a Gaussian-likelihood
+floor nor per-class floors did better on the held-out seeds.
+
+**Build and machines.** Release, `--features gpu`. Seeds 3012..3099 ran on
+`mew` (24 cores, 6 processes × 4 threads): a median 675 s per part per
+process, about 110 s per part in wall time. The rest ran on an Apple M4 Max
+under other load.

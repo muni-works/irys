@@ -334,16 +334,23 @@ pub struct V1 {
     pub sigma: (f64, f64),
 }
 
-/// The judge's σ, calibrated against the synthetic gate
+/// The judge's σ, calibrated against the 124-part synthetic gate
 /// (`docs/recon-v1-gate100-report.md`): `σ' = √((c σ)² + b²)` in mm, `c σ`
-/// for an angle. Fitted on the even seeds' dimensions, validated on the
-/// odd ones. The Fisher σ alone is the photo's noise through the fit; what
-/// it leaves out is the model's own bias (shading the appearance model
-/// cannot reproduce pulls an edge by a fraction of a pixel, the same way
-/// on every view), which no amount of averaging over pixels removes.
-pub const SIGMA_SCALE: f64 = 1.0;
+/// for an angle. `c` is the 68.27th percentile of |error| / σ over the even
+/// seeds' 440 recovered dimensions (bootstrap 95% 12.7–21.8); on the odd
+/// seeds' 347 it covers 68% at 1σ'. The Fisher σ is the photo's noise
+/// through the fit; what it leaves out is the model's own bias (shading the
+/// appearance model cannot reproduce pulls an edge the same way on every
+/// view), which dominates: |error| and σ have Spearman ρ −0.15. A floor
+/// `b` fitted by Gaussian likelihood or per parameter class did not
+/// validate better, so `b` is 0. The plate's height is the known misfit
+/// (recovered 0.18 mm low on average; 12% inside 1σ').
+pub const SIGMA_SCALE: f64 = 17.8;
 /// The floor `b` of [`SIGMA_SCALE`]'s model, mm.
 pub const SIGMA_FLOOR_MM: f64 = 0.0;
+/// The errors are heavier-tailed than a Gaussian: a 95% interval is
+/// `±SIGMA_K95 σ'`, not `±2σ'` (fitted on the even seeds; 96% on the odd).
+pub const SIGMA_K95: f64 = 6.72;
 
 /// One parameter's calibrated σ ([`SIGMA_SCALE`]).
 pub fn calibrated_sigma(sigma: f64, unit: crate::dsl::Unit) -> f64 {

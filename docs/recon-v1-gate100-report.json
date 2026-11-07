@@ -1,0 +1,895 @@
+{
+ "sets": {
+  "in-grammar": {
+   "n": 100,
+   "pass_05": {
+    "k": 40,
+    "p": 0.4,
+    "lo": 0.3094012864324589,
+    "hi": 0.4979974132089382
+   },
+   "pass_1": {
+    "k": 52,
+    "p": 0.52,
+    "lo": 0.4231657776522397,
+    "hi": 0.615354482419481
+   },
+   "topology": {
+    "k": 60,
+    "p": 0.6,
+    "lo": 0.5020025867910618,
+    "hi": 0.6905987135675411
+   },
+   "pass_1_given_topology": {
+    "k": 52,
+    "n": 60,
+    "p": 0.8666666666666667,
+    "lo": 0.7583484032350039,
+    "hi": 0.9308589051941303
+   }
+  },
+  "out-of-grammar": {
+   "n": 24,
+   "pass_05": {
+    "k": 5,
+    "p": 0.20833333333333334,
+    "lo": 0.09244825352851857,
+    "hi": 0.40470453253188665
+   },
+   "pass_1": {
+    "k": 9,
+    "p": 0.375,
+    "lo": 0.21159367559548778,
+    "hi": 0.5729003755732572
+   },
+   "topology": {
+    "k": 10,
+    "p": 0.4166666666666667,
+    "lo": 0.24467602609811764,
+    "hi": 0.6116533413477124
+   },
+   "pass_1_given_topology": {
+    "k": 9,
+    "n": 10,
+    "p": 0.9,
+    "lo": 0.5958499732047615,
+    "hi": 0.9821237869049271
+   }
+  },
+  "all": {
+   "n": 124,
+   "pass_05": {
+    "k": 45,
+    "p": 0.3629032258064516,
+    "lo": 0.28357014182263524,
+    "hi": 0.45047544625464736
+   },
+   "pass_1": {
+    "k": 61,
+    "p": 0.49193548387096775,
+    "lo": 0.40551606493135967,
+    "hi": 0.5788395578967157
+   },
+   "topology": {
+    "k": 70,
+    "p": 0.5645161290322581,
+    "lo": 0.47660751506366933,
+    "hi": 0.6485475023117273
+   },
+   "pass_1_given_topology": {
+    "k": 61,
+    "n": 70,
+    "p": 0.8714285714285714,
+    "lo": 0.7733524405057483,
+    "hi": 0.9308589988466248
+   }
+  }
+ },
+ "calibration": {
+  "n_dims": {
+   "fit (even seeds)": 440,
+   "validate (odd seeds)": 347
+  },
+  "median_ratio_err_over_sigma": 6.003283868380094,
+  "scale": {
+   "c": 17.84434170596114,
+   "c_95": [
+    12.735228484355789,
+    21.797049827764486
+   ]
+  },
+  "scale_floor_ml": {
+   "c": 0.007943282347242816,
+   "b_mm": 0.4786300923226383
+  },
+  "class_floor": {
+   "c": 1.0,
+   "b_mm": {
+    "corner": 0.11726981299885389,
+    "depth": 0.20237859986423862,
+    "height": 0.23292992209118055,
+    "length": 0.30283852034691766,
+    "phase (arc mm)": 1.734723475976807e-17,
+    "pitch": 0.01434131584272887,
+    "position": 0.10358277563245964,
+    "radius": 0.1055297272554078,
+    "w/d": 0.19291376226478338
+   },
+   "k95": 2.98254981649596
+  },
+  "scale_k95": 6.716883414878719,
+  "spearman_err_sigma": -0.14540000745441592,
+  "coverage": {
+   "judge (raw)": {
+    "fit": {
+     "n": 440,
+     "k1": 71,
+     "k2": 128,
+     "p1": 0.16136363636363638,
+     "p2": 0.2909090909090909
+    },
+    "validate": {
+     "n": 347,
+     "k1": 66,
+     "k2": 105,
+     "p1": 0.19020172910662825,
+     "p2": 0.3025936599423631
+    }
+   },
+   "scaled, c = 17.8": {
+    "fit": {
+     "n": 440,
+     "k1": 300,
+     "k2": 345,
+     "p1": 0.6818181818181818,
+     "p2": 0.7840909090909091
+    },
+    "validate": {
+     "n": 347,
+     "k1": 236,
+     "k2": 274,
+     "p1": 0.6801152737752162,
+     "p2": 0.7896253602305475
+    }
+   },
+   "scaled + floor (Gaussian ML), c = 0.0, b = 0.479 mm": {
+    "fit": {
+     "n": 440,
+     "k1": 424,
+     "k2": 435,
+     "p1": 0.9636363636363636,
+     "p2": 0.9886363636363636
+    },
+    "validate": {
+     "n": 347,
+     "k1": 323,
+     "k2": 340,
+     "p1": 0.930835734870317,
+     "p2": 0.9798270893371758
+    }
+   },
+   "class floor": {
+    "fit": {
+     "n": 440,
+     "k1": 305,
+     "k2": 397,
+     "k95": 418
+    },
+    "validate": {
+     "n": 347,
+     "k1": 216,
+     "k2": 291,
+     "k95": 317
+    }
+   }
+  },
+  "validate_by_param": {
+   "corner": {
+    "n": 21,
+    "scaled": [
+     0.6190476190476191,
+     0.8571428571428571
+    ],
+    "class_floor": [
+     0.5238095238095238,
+     0.7619047619047619
+    ]
+   },
+   "depth": {
+    "n": 20,
+    "scaled": [
+     0.95,
+     0.95
+    ],
+    "class_floor": [
+     0.45,
+     0.8
+    ]
+   },
+   "height": {
+    "n": 33,
+    "scaled": [
+     0.12121212121212122,
+     0.21212121212121213
+    ],
+    "class_floor": [
+     0.6666666666666666,
+     0.9696969696969697
+    ]
+   },
+   "length": {
+    "n": 13,
+    "scaled": [
+     0.6153846153846154,
+     0.7692307692307693
+    ],
+    "class_floor": [
+     0.38461538461538464,
+     0.5384615384615384
+    ]
+   },
+   "phase (arc mm)": {
+    "n": 5,
+    "scaled": [
+     1.0,
+     1.0
+    ],
+    "class_floor": [
+     0.8,
+     1.0
+    ]
+   },
+   "pitch": {
+    "n": 8,
+    "scaled": [
+     1.0,
+     1.0
+    ],
+    "class_floor": [
+     0.5,
+     0.875
+    ]
+   },
+   "position": {
+    "n": 112,
+    "scaled": [
+     0.9017857142857143,
+     0.9642857142857143
+    ],
+    "class_floor": [
+     0.6696428571428571,
+     0.7857142857142857
+    ]
+   },
+   "radius": {
+    "n": 69,
+    "scaled": [
+     0.8115942028985508,
+     0.9420289855072463
+    ],
+    "class_floor": [
+     0.5797101449275363,
+     0.8260869565217391
+    ]
+   },
+   "w/d": {
+    "n": 66,
+    "scaled": [
+     0.3333333333333333,
+     0.5151515151515151
+    ],
+    "class_floor": [
+     0.696969696969697,
+     0.9545454545454546
+    ]
+   }
+  }
+ },
+ "ood_kinds": {
+  "circ_dense": {
+   "n": 4,
+   "pass_05": 1,
+   "pass_1": 2,
+   "topology": 2
+  },
+  "diagonal": {
+   "n": 4,
+   "pass_05": 2,
+   "pass_1": 2,
+   "topology": 2
+  },
+  "edge_hole": {
+   "n": 4,
+   "pass_05": 1,
+   "pass_1": 1,
+   "topology": 1
+  },
+  "overlap": {
+   "n": 4,
+   "pass_05": 0,
+   "pass_1": 0,
+   "topology": 0
+  },
+  "thick": {
+   "n": 4,
+   "pass_05": 1,
+   "pass_1": 1,
+   "topology": 1
+  },
+  "unround": {
+   "n": 4,
+   "pass_05": 0,
+   "pass_1": 3,
+   "topology": 4
+  }
+ },
+ "cdf": {
+  "in-grammar": {
+   "0.1": 0.0,
+   "0.2": 0.05,
+   "0.3": 0.18,
+   "0.5": 0.4,
+   "0.75": 0.49,
+   "1.0": 0.52,
+   "1.5": 0.54,
+   "2.0": 0.55,
+   "3.0": 0.58,
+   "median_topology_ok": 0.3834370115980761,
+   "p90_topology_ok": 1.4063526096043208
+  },
+  "out-of-grammar": {
+   "0.1": 0.0,
+   "0.2": 0.125,
+   "0.3": 0.125,
+   "0.5": 0.20833333333333334,
+   "0.75": 0.3333333333333333,
+   "1.0": 0.375,
+   "1.5": 0.375,
+   "2.0": 0.4166666666666667,
+   "3.0": 0.4166666666666667,
+   "median_topology_ok": 0.4386279397241466,
+   "p90_topology_ok": 0.8847356427170064
+  },
+  "all": {
+   "0.1": 0.0,
+   "0.2": 0.06451612903225806,
+   "0.3": 0.1693548387096774,
+   "0.5": 0.3629032258064516,
+   "0.75": 0.4596774193548387,
+   "1.0": 0.49193548387096775,
+   "1.5": 0.5080645161290323,
+   "2.0": 0.5241935483870968,
+   "3.0": 0.5483870967741935,
+   "median_topology_ok": 0.3834370115980761,
+   "p90_topology_ok": 1.387084960650238
+  }
+ },
+ "by_feature": [
+  {
+   "kind": "base",
+   "param": "corner",
+   "n": 44,
+   "median": 0.08445682214973083,
+   "p90": 0.26015671533742946,
+   "max": 0.4638603387713829,
+   "over_05": 0
+  },
+  {
+   "kind": "base",
+   "param": "height",
+   "n": 70,
+   "median": 0.17844970345190792,
+   "p90": 0.31804664674799427,
+   "max": 0.4779659131019045,
+   "over_05": 0
+  },
+  {
+   "kind": "base",
+   "param": "w/d",
+   "n": 140,
+   "median": 0.1225396904533973,
+   "p90": 0.31070440016832995,
+   "max": 0.7761332896252355,
+   "over_05": 2
+  },
+  {
+   "kind": "boss",
+   "param": "depth",
+   "n": 29,
+   "median": 0.09579833648873226,
+   "p90": 0.493691671675885,
+   "max": 0.8812592797239365,
+   "over_05": 3
+  },
+  {
+   "kind": "boss",
+   "param": "position",
+   "n": 58,
+   "median": 0.13243524776307147,
+   "p90": 0.4441329530242035,
+   "max": 1.700541468724154,
+   "over_05": 6
+  },
+  {
+   "kind": "boss",
+   "param": "radius",
+   "n": 29,
+   "median": 0.13684596194796672,
+   "p90": 0.4420030085578412,
+   "max": 0.5576367629475465,
+   "over_05": 1
+  },
+  {
+   "kind": "circular_holes",
+   "param": "phase (arc mm)",
+   "n": 8,
+   "median": 0.01173292005146018,
+   "p90": 0.020501006054862256,
+   "max": 0.021889746742224235,
+   "over_05": 0
+  },
+  {
+   "kind": "circular_holes",
+   "param": "position",
+   "n": 16,
+   "median": 0.044510371941803406,
+   "p90": 0.08920477562579787,
+   "max": 0.3391034305677376,
+   "over_05": 0
+  },
+  {
+   "kind": "circular_holes",
+   "param": "radius",
+   "n": 16,
+   "median": 0.01864292118373556,
+   "p90": 0.07830715415696665,
+   "max": 0.11776661079584372,
+   "over_05": 0
+  },
+  {
+   "kind": "counterbore",
+   "param": "depth",
+   "n": 22,
+   "median": 0.22756111087589526,
+   "p90": 0.7795295480595179,
+   "max": 3.699930680548328,
+   "over_05": 3
+  },
+  {
+   "kind": "counterbore",
+   "param": "position",
+   "n": 44,
+   "median": 0.0702420187583952,
+   "p90": 0.18745602877244916,
+   "max": 0.39749873370633004,
+   "over_05": 0
+  },
+  {
+   "kind": "counterbore",
+   "param": "radius",
+   "n": 44,
+   "median": 0.07138803485958567,
+   "p90": 0.3842290871280523,
+   "max": 0.8565262601417372,
+   "over_05": 4
+  },
+  {
+   "kind": "hole",
+   "param": "position",
+   "n": 74,
+   "median": 0.059711478759409076,
+   "p90": 0.1775489171839822,
+   "max": 0.4061687138209038,
+   "over_05": 0
+  },
+  {
+   "kind": "hole",
+   "param": "radius",
+   "n": 37,
+   "median": 0.03771176104977059,
+   "p90": 0.3383912435097794,
+   "max": 0.5806689713525612,
+   "over_05": 2
+  },
+  {
+   "kind": "linear_holes",
+   "param": "pitch",
+   "n": 20,
+   "median": 0.022342461589530828,
+   "p90": 0.09864618618345668,
+   "max": 0.20801478939799978,
+   "over_05": 0
+  },
+  {
+   "kind": "linear_holes",
+   "param": "position",
+   "n": 20,
+   "median": 0.06365223236831863,
+   "p90": 0.13125509380278355,
+   "max": 0.19038707676220668,
+   "over_05": 0
+  },
+  {
+   "kind": "linear_holes",
+   "param": "radius",
+   "n": 10,
+   "median": 0.024483274556664325,
+   "p90": 0.15107458990511843,
+   "max": 0.24134913857166973,
+   "over_05": 0
+  },
+  {
+   "kind": "slot",
+   "param": "length",
+   "n": 29,
+   "median": 0.30424053050337196,
+   "p90": 2.4537188247129014,
+   "max": 8.037982386965524,
+   "over_05": 11
+  },
+  {
+   "kind": "slot",
+   "param": "position",
+   "n": 58,
+   "median": 0.07273973189474559,
+   "p90": 0.3262638161996401,
+   "max": 3.9349397781261404,
+   "over_05": 4
+  },
+  {
+   "kind": "slot",
+   "param": "radius",
+   "n": 29,
+   "median": 0.052897324233249776,
+   "p90": 0.2071983036683446,
+   "max": 0.6061012340364775,
+   "over_05": 1
+  }
+ ],
+ "topology_failures": {
+  "missed hole": 11,
+  "counterbore\u2192hole": 10,
+  "extra hole": 10,
+  "hole\u2192counterbore": 9,
+  "extra counterbore": 7,
+  "corner sharp\u2192fillet": 7,
+  "extra boss": 5,
+  "no result": 4,
+  "missed slotx": 2,
+  "counterbore\u2192boss": 2,
+  "missed linear\u00d74": 2,
+  "missed boss": 2,
+  "hole\u2192linear\u00d72": 2,
+  "linear\u00d72\u2192counterbore": 2,
+  "hole\u2192boss": 2,
+  "circular\u00d73\u2192boss": 2,
+  "hole\u2192slotx": 2,
+  "hole\u2192sloty": 2,
+  "circular\u00d74\u2192counterbore": 1,
+  "linear\u00d73\u2192counterbore": 1,
+  "counterbore\u2192linear\u00d72": 1,
+  "linear\u00d74\u2192counterbore": 1,
+  "circular\u00d73\u2192hole": 1,
+  "missed sloty": 1,
+  "slotx\u2192counterbore": 1,
+  "boss\u2192counterbore": 1,
+  "missed linear\u00d72": 1,
+  "circular\u00d74\u2192boss": 1,
+  "extra linear\u00d72": 1,
+  "circular\u00d75\u2192counterbore": 1,
+  "counterbore\u2192sloty": 1,
+  "missed counterbore": 1,
+  "circular\u00d77\u2192boss": 1,
+  "extra slotx": 1,
+  "extra sloty": 1
+ },
+ "topology_failures_by_part": [
+  {
+   "seed": 3003,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3005,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3006,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3012,
+   "ood": "",
+   "modes": "circular\u00d74\u2192counterbore; extra hole; extra hole; extra hole"
+  },
+  {
+   "seed": 3022,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3023,
+   "ood": "",
+   "modes": "linear\u00d73\u2192counterbore; extra counterbore; extra hole"
+  },
+  {
+   "seed": 3024,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3027,
+   "ood": "",
+   "modes": "corner sharp\u2192fillet; hole\u2192counterbore"
+  },
+  {
+   "seed": 3028,
+   "ood": "",
+   "modes": "counterbore\u2192hole; missed slotx"
+  },
+  {
+   "seed": 3029,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3030,
+   "ood": "",
+   "modes": "no result"
+  },
+  {
+   "seed": 3031,
+   "ood": "",
+   "modes": "no result"
+  },
+  {
+   "seed": 3032,
+   "ood": "",
+   "modes": "counterbore\u2192linear\u00d72; missed hole"
+  },
+  {
+   "seed": 3035,
+   "ood": "",
+   "modes": "counterbore\u2192boss; missed linear\u00d74"
+  },
+  {
+   "seed": 3037,
+   "ood": "",
+   "modes": "missed boss; missed linear\u00d74"
+  },
+  {
+   "seed": 3038,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3039,
+   "ood": "",
+   "modes": "hole\u2192linear\u00d72; missed hole"
+  },
+  {
+   "seed": 3040,
+   "ood": "",
+   "modes": "no result"
+  },
+  {
+   "seed": 3041,
+   "ood": "",
+   "modes": "linear\u00d74\u2192counterbore; extra counterbore; extra hole; extra hole"
+  },
+  {
+   "seed": 3051,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3053,
+   "ood": "",
+   "modes": "linear\u00d72\u2192counterbore; extra hole"
+  },
+  {
+   "seed": 3056,
+   "ood": "",
+   "modes": "missed hole"
+  },
+  {
+   "seed": 3058,
+   "ood": "",
+   "modes": "hole\u2192boss"
+  },
+  {
+   "seed": 3059,
+   "ood": "",
+   "modes": "circular\u00d73\u2192boss; extra boss; extra hole"
+  },
+  {
+   "seed": 3060,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3062,
+   "ood": "",
+   "modes": "corner sharp\u2192fillet"
+  },
+  {
+   "seed": 3063,
+   "ood": "",
+   "modes": "circular\u00d73\u2192hole"
+  },
+  {
+   "seed": 3069,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3071,
+   "ood": "",
+   "modes": "missed boss; missed hole; missed sloty"
+  },
+  {
+   "seed": 3072,
+   "ood": "",
+   "modes": "corner sharp\u2192fillet; slotx\u2192counterbore; extra hole"
+  },
+  {
+   "seed": 3074,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3075,
+   "ood": "",
+   "modes": "no result"
+  },
+  {
+   "seed": 3076,
+   "ood": "",
+   "modes": "hole\u2192boss; extra boss"
+  },
+  {
+   "seed": 3078,
+   "ood": "",
+   "modes": "boss\u2192counterbore; missed hole"
+  },
+  {
+   "seed": 3079,
+   "ood": "",
+   "modes": "corner sharp\u2192fillet; missed linear\u00d72"
+  },
+  {
+   "seed": 3082,
+   "ood": "",
+   "modes": "circular\u00d74\u2192boss; extra counterbore; extra linear\u00d72"
+  },
+  {
+   "seed": 3088,
+   "ood": "",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 3096,
+   "ood": "",
+   "modes": "circular\u00d75\u2192counterbore; extra counterbore; extra counterbore; extra counterbore"
+  },
+  {
+   "seed": 3097,
+   "ood": "",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 3099,
+   "ood": "",
+   "modes": "corner sharp\u2192fillet; counterbore\u2192sloty"
+  },
+  {
+   "seed": 9000,
+   "ood": "edge_hole",
+   "modes": "hole\u2192slotx"
+  },
+  {
+   "seed": 9001,
+   "ood": "overlap",
+   "modes": "hole\u2192slotx; missed hole"
+  },
+  {
+   "seed": 9002,
+   "ood": "diagonal",
+   "modes": "linear\u00d72\u2192counterbore; extra hole"
+  },
+  {
+   "seed": 9005,
+   "ood": "thick",
+   "modes": "counterbore\u2192boss"
+  },
+  {
+   "seed": 9006,
+   "ood": "edge_hole",
+   "modes": "missed hole"
+  },
+  {
+   "seed": 9007,
+   "ood": "overlap",
+   "modes": "corner sharp\u2192fillet; circular\u00d73\u2192boss; hole\u2192linear\u00d72"
+  },
+  {
+   "seed": 9008,
+   "ood": "diagonal",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 9011,
+   "ood": "thick",
+   "modes": "missed counterbore; missed hole; missed slotx"
+  },
+  {
+   "seed": 9013,
+   "ood": "overlap",
+   "modes": "corner sharp\u2192fillet; hole\u2192sloty; missed hole"
+  },
+  {
+   "seed": 9015,
+   "ood": "circ_dense",
+   "modes": "hole\u2192counterbore"
+  },
+  {
+   "seed": 9017,
+   "ood": "thick",
+   "modes": "counterbore\u2192hole"
+  },
+  {
+   "seed": 9018,
+   "ood": "edge_hole",
+   "modes": "hole\u2192counterbore; missed hole"
+  },
+  {
+   "seed": 9019,
+   "ood": "overlap",
+   "modes": "hole\u2192sloty; missed hole"
+  },
+  {
+   "seed": 9021,
+   "ood": "circ_dense",
+   "modes": "circular\u00d77\u2192boss; extra boss; extra boss; extra boss; extra counterbore; extra slotx; extra sloty"
+  }
+ ],
+ "height_trades": [
+  {
+   "seed": 3008,
+   "pass_1": true,
+   "h": -0.2322444192781994
+  }
+ ],
+ "base_h_signed": {
+  "n": 70,
+  "mean": -0.17748076371329388,
+  "median": -0.17844970345190792,
+  "frac_negative": 0.9142857142857143
+ },
+ "over_1mm_worst_dimension": [
+  {
+   "kind": "slot",
+   "param": "length",
+   "parts": 6
+  },
+  {
+   "kind": "counterbore",
+   "param": "depth",
+   "parts": 2
+  },
+  {
+   "kind": "boss",
+   "param": "position",
+   "parts": 1
+  }
+ ],
+ "seconds": {
+  "median": 517.648285237,
+  "mean": 675.6589317354354,
+  "p90": 1384.8073015066,
+  "max": 2483.381357756,
+  "total_h": 23.272696537553887
+ }
+}
