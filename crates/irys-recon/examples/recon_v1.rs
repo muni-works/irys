@@ -44,6 +44,9 @@ struct Truth {
     size: (usize, usize),
     extra_gamma: f64,
     jpeg_quality: u8,
+    /// Out-of-grammar kind (`--ood`), or none for v0's generator.
+    #[serde(default)]
+    ood: Option<String>,
 }
 
 fn args() -> (String, Vec<String>) {
@@ -154,6 +157,7 @@ fn render(a: &[String]) {
         .collect();
     let pla = [[0.85, 0.28, 0.04], [0.05, 0.18, 0.65], [0.65, 0.05, 0.06], [0.08, 0.45, 0.15], [0.80, 0.62, 0.04], [0.35, 0.08, 0.45]];
     let views: u64 = opt(a, "--views", 1u64);
+    let ood_mode = a.iter().any(|x| x == "--ood");
     for seed in seeds(a) {
       for k in 0..views {
         // Every view redraws the same scene (same generator, same order);
@@ -161,7 +165,7 @@ fn render(a: &[String]) {
         let out = if views > 1 { out.join(format!("v{k}")) } else { out.clone() };
         std::fs::create_dir_all(&out).unwrap();
         let mut rng = Mix(seed * 7919 + 13);
-        let truth = generate::program(seed);
+        let (truth, ood) = if ood_mode { let (p, k) = ood_program(seed); (p, Some(k)) } else { (generate::program(seed), None) };
         let solid = truth.build().expect("gate parts build");
         let (lp, lt) = geom::mesh(&solid);
         // Where the part stands: beside the tag, clear of it.
@@ -306,11 +310,147 @@ fn render(a: &[String]) {
             size,
             extra_gamma,
             jpeg_quality: q,
+            ood: ood.map(str::to_string),
         };
         std::fs::write(out.join(format!("{seed}.json")), serde_json::to_string_pretty(&t).unwrap()).unwrap();
         println!("seed {seed} view {k}: {:.1}s, pose ({:.1}, {:.1}, {:.1}°), el {:.0}°, {env_name}", t0.elapsed().as_secs_f64(), pose[0], pose[1], pose[2], el);
       }
     }
+}
+
+/// The out-of-grammar kinds, in seed order (`seed % 6`).
+const OOD_KINDS: [&str; 6] = ["edge_hole", "overlap", "diagonal", "circ_dense", "unround", "thick"];
+
+/// A part v0's generator never draws, still a [`Program`] so its errors are
+/// measurable: a hole whose wall to the plate's edge is under the
+/// generator's 1.5 mm margin, two holes cut into each other (a keyhole),
+/// a linear pattern on a diagonal, a circular pattern of 7–8 small holes,
+/// every dimension off the 0.1 mm grid, or a plate 20–28 mm thick with
+/// tall bosses. The first four start from one of v0's features; the last
+/// two perturb a whole v0 part.
+fn ood_program(seed: u64) -> (Program, &'static str) {
+    use irys_recon::dsl::{Corner, Feature};
+    let kind = OOD_KINDS[(seed % OOD_KINDS.len() as u64) as usize];
+    let mut r = Mix(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x00D0);
+    let mut u = |a: f64, b: f64| a + (b - a) * r.uniform();
+    let mm = |x: f64| (x * 1000.0).round() / 1000.0;
+    let blend = |p: &Program| match p.corner {
+        Corner::Sharp => 0.0,
+        Corner::Fillet(b) | Corner::Chamfer(b) => b,
+    };
+    // Discs of `extra` clear of every other feature by 1.5 mm, inside the
+    // plate by `edge` mm and clear of the corner blend; hole radii of
+    // different features 0.6 mm apart (else a canonicaliser merges them).
+    let clear = |p: &Program, extra: &[(f64, f64, f64)], edge: f64| {
+        let (w, d, b) = (p.w, p.d, blend(p));
+        for &(x, y, rr) in extra {
+            if x.abs() > w / 2.0 - edge - rr || y.abs() > d / 2.0 - edge - rr {
+                return false;
+            }
+            if x.abs() > w / 2.0 - b - rr - 1.5 && y.abs() > d / 2.0 - b - rr - 1.5 {
+                return false;
+            }
+            for f in &p.features {
+                for (fx, fy, fr) in f.footprint() {
+                    if (fx - x).hypot(fy - y) < fr + rr + 1.5 {
+                        return false;
+                    }
+                }
+                if matches!(f, Feature::Hole { .. } | Feature::LinearHoles { .. } | Feature::CircularHoles { .. })
+                    && f.holes().iter().any(|h| (h.2 - rr).abs() < 0.6)
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+    for attempt in 0.. {
+        let mut p = generate::program(seed * 31 + attempt);
+        if (kind != "unround" && kind != "thick") && p.features.len() > 1 {
+            p.features.truncate(1);
+        }
+        let (w, d) = (p.w, p.d);
+        let ok = match kind {
+            "edge_hole" => {
+                let rr = mm(u(2.0, 4.0));
+                let wall = u(0.6, 1.2);
+                let side = u(0.0, 4.0) as u32;
+                let t = u(-1.0, 1.0);
+                let (hx, hy) = (w / 2.0 - blend(&p) - rr - 3.0, d / 2.0 - blend(&p) - rr - 3.0);
+                let (x, y) = match side {
+                    0 => (mm(w / 2.0 - wall - rr), mm(t * hy)),
+                    1 => (mm(-(w / 2.0 - wall - rr)), mm(t * hy)),
+                    2 => (mm(t * hx), mm(d / 2.0 - wall - rr)),
+                    _ => (mm(t * hx), mm(-(d / 2.0 - wall - rr))),
+                };
+                let c = clear(&p, &[(x, y, rr)], 0.5);
+                p.features.push(Feature::Hole { x, y, r: rr });
+                c
+            }
+            "overlap" => {
+                let r1 = mm(u(2.5, 4.0));
+                let r2 = mm(r1 + u(0.8, 1.6));
+                let (x, y) = (u(-w / 2.0 + 10.0, w / 2.0 - 10.0), u(-d / 2.0 + 10.0, d / 2.0 - 10.0));
+                let (a, s) = (u(0.0, 360.0).to_radians(), u(0.55, 0.85) * (r1 + r2));
+                let (x1, y1, x2, y2) = (mm(x), mm(y), mm(x + s * a.cos()), mm(y + s * a.sin()));
+                let c = clear(&p, &[(x1, y1, r1), (x2, y2, r2)], 1.5);
+                p.features.push(Feature::Hole { x: x1, y: y1, r: r1 });
+                p.features.push(Feature::Hole { x: x2, y: y2, r: r2 });
+                c
+            }
+            "diagonal" => {
+                let n = 2 + (u(0.0, 3.0)) as usize;
+                let (sp, th) = (u(9.0, 15.0), (u(20.0, 70.0) + 90.0 * (u(0.0, 2.0)).floor()).to_radians());
+                let (dx, dy) = (mm(sp * th.cos()), mm(sp * th.sin()));
+                let rr = mm(u(1.8, 3.2));
+                let (cx, cy) = (u(-w / 4.0, w / 4.0), u(-d / 4.0, d / 4.0));
+                let (x0, y0) = (mm(cx - dx * (n - 1) as f64 / 2.0), mm(cy - dy * (n - 1) as f64 / 2.0));
+                let f = Feature::LinearHoles { x: x0, y: y0, dx, dy, r: rr, n };
+                let c = clear(&p, &f.footprint(), 1.5);
+                p.features.push(f);
+                c
+            }
+            "circ_dense" => {
+                let n = 7 + (u(0.0, 2.0)) as usize;
+                let (rad, rr) = (mm(u(10.0, 15.0)), mm(u(1.6, 2.2)));
+                let (x, y) = (mm(u(-w / 4.0, w / 4.0)), mm(u(-d / 4.0, d / 4.0)));
+                let f = Feature::CircularHoles { x, y, rad, phase: mm(u(0.0, 360.0 / n as f64)), r: rr, n };
+                let spaced = std::f64::consts::TAU * rad / n as f64 > 2.0 * rr + 1.5;
+                let c = spaced && clear(&p, &f.footprint(), 1.5);
+                p.features.push(f);
+                c
+            }
+            "unround" => {
+                let mut x = p.params();
+                for v in &mut x {
+                    *v = mm(*v + u(-0.05, 0.05));
+                }
+                p.set_params(&x);
+                p.valid()
+            }
+            _ => {
+                p.h = mm(u(20.0, 28.0));
+                for f in &mut p.features {
+                    if let Feature::Boss { bh, .. } = f {
+                        *bh = mm(u(12.0, 20.0));
+                    }
+                }
+                p.valid()
+            }
+        };
+        if !ok {
+            continue;
+        }
+        let c = canon::canonical(&p);
+        // The canonical form must keep what makes the part out of grammar
+        // (the same features, the same count).
+        if c.features.len() != p.features.len() || c.build().is_err() {
+            continue;
+        }
+        return (c, kind);
+    }
+    unreachable!()
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
@@ -344,17 +484,144 @@ struct Part {
     pla: [f64; 3],
     seconds: f64,
     error: Option<String>,
+    /// Out-of-grammar kind, if the part is one.
+    #[serde(default)]
+    ood: Option<String>,
+    /// Per recovered dimension on a correct-topology part: |error| and the
+    /// judge's σ of the parameter it came from (none when canonicalisation
+    /// made a feature the fit did not have).
+    #[serde(default)]
+    dims: Vec<Dim>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct Dim {
+    name: String,
+    /// The truth feature's kind (`base` for the plate).
+    kind: String,
+    err: f64,
+    /// Recovered minus truth (a phase's |error| as is).
+    signed: f64,
+    sigma: Option<f64>,
 }
 
 /// The recovered program turned by the quarter turn that brings its yaw
 /// closest to the truth's, and the pose error after it.
-fn aligned(tp: [f64; 3], rec: &Program) -> (Program, [f64; 3]) {
+fn aligned(tp: [f64; 3], rec: &Program) -> (Program, [f64; 3], i32) {
     let rp = rec.pose.unwrap_or([0.0; 3]);
     let wrap = |a: f64| (a + 540.0).rem_euclid(360.0) - 180.0;
     let k = (0..4).min_by(|&a, &b| wrap(rp[2] - 90.0 * a as f64 - tp[2]).abs().total_cmp(&wrap(rp[2] - 90.0 * b as f64 - tp[2]).abs())).unwrap();
     let q = rec.quarter_turned(k);
     let qp = q.pose.unwrap();
-    (q, [qp[0] - tp[0], qp[1] - tp[1], wrap(qp[2] - tp[2])])
+    (q, [qp[0] - tp[0], qp[1] - tp[1], wrap(qp[2] - tp[2])], k)
+}
+
+/// Each of `canon::errors`' dimensions with the σ of the fitted parameter
+/// it measures. The judge's σ index the fit's own program (`fit`, before
+/// canonicalisation and the quarter turn `k`), so: replay `errors`' greedy
+/// match of truth to recovered features (canonical, turned), then find the
+/// fit's feature behind each canonical one (same family, nearest centroid),
+/// and swap x↔y, dx↔dy, w↔d under an odd turn. A circular pattern's phase
+/// error is mm of arc, so its σ is too.
+fn dims(truth: &Program, fit: &Program, k: i32, sigma: &[(String, f64)]) -> Vec<Dim> {
+    use irys_recon::dsl::Feature;
+    let Some(errs) = canon::errors(truth, &fit.quarter_turned(k)) else { return Vec::new() };
+    let sig: std::collections::HashMap<&str, f64> = sigma.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+    let odd = k.rem_euclid(2) == 1;
+    let swap = |n: &str| -> String {
+        if !odd {
+            return n.into();
+        }
+        match n {
+            "w" => "d".into(),
+            "d" => "w".into(),
+            "x" => "y".into(),
+            "y" => "x".into(),
+            "dx" => "dy".into(),
+            "dy" => "dx".into(),
+            n => n.into(),
+        }
+    };
+    let (t, r) = (canon::canonical(truth), canon::canonical(&fit.quarter_turned(k)));
+    let turned = fit.quarter_turned(k);
+    let family = |f: &Feature| match f {
+        Feature::Hole { .. } | Feature::LinearHoles { .. } | Feature::CircularHoles { .. } => "holes",
+        f => f.kind(),
+    };
+    let centroid = |f: &Feature| {
+        let h = f.footprint();
+        let n = h.len() as f64;
+        (h.iter().map(|p| p.0).sum::<f64>() / n, h.iter().map(|p| p.1).sum::<f64>() / n)
+    };
+    // errors' greedy match: truth feature i → canonical recovered j.
+    let mut used = vec![false; r.features.len()];
+    let mut to_rec = Vec::new();
+    for ft in &t.features {
+        let pt = ft.params();
+        let j = r
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(j, fr)| !used[*j] && fr.signature() == ft.signature())
+            .min_by(|(_, a), (_, b)| {
+                let (pa, pb) = (a.params(), b.params());
+                (pa[0] - pt[0]).hypot(pa[1] - pt[1]).total_cmp(&(pb[0] - pt[0]).hypot(pb[1] - pt[1]))
+            })
+            .map(|(j, _)| j);
+        if let Some(j) = j {
+            used[j] = true;
+        }
+        to_rec.push(j);
+    }
+    errs.into_iter()
+        .map(|(name, err)| {
+            let (kind, signed) = if let Some(b) = name.strip_prefix("base.") {
+                let v = |p: &Program| match b {
+                    "w" => p.w,
+                    "d" => p.d,
+                    "h" => p.h,
+                    _ => p.params()[3],
+                };
+                ("base".to_string(), v(&r) - v(&t))
+            } else {
+                let (fi, pn) = name.split_once('.').unwrap();
+                let i: usize = fi[1..].parse().unwrap();
+                let ft = &t.features[i];
+                let k = ft.names().iter().position(|(n, _)| *n == pn).unwrap();
+                let s = match to_rec[i] {
+                    Some(j) if pn != "phase" => r.features[j].params()[k] - ft.params()[k],
+                    _ => err,
+                };
+                (ft.kind().to_string(), s)
+            };
+            let sigma = if let Some(b) = name.strip_prefix("base.") {
+                sig.get(format!("base.{}", swap(b)).as_str()).copied()
+            } else {
+                let (fi, pn) = name.split_once('.').unwrap();
+                let i: usize = fi[1..].parse().unwrap();
+                to_rec[i].and_then(|j| {
+                    let fr = &r.features[j];
+                    let c = centroid(fr);
+                    let m = turned
+                        .features
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, g)| family(g) == family(fr) && g.kind() == fr.kind())
+                        .min_by(|(_, a), (_, b)| {
+                            let (ca, cb) = (centroid(a), centroid(b));
+                            (ca.0 - c.0).hypot(ca.1 - c.1).total_cmp(&(cb.0 - c.0).hypot(cb.1 - c.1))
+                        })?
+                        .0;
+                    let s = sig.get(format!("f{m}.{}", swap(pn)).as_str()).copied()?;
+                    Some(match (pn, fr) {
+                        ("phase", Feature::CircularHoles { rad, .. }) => s.to_radians() * rad,
+                        _ => s,
+                    })
+                })
+            };
+            Dim { name, kind, err, signed, sigma }
+        })
+        .collect()
 }
 
 fn gate(a: &[String]) {
@@ -383,7 +650,7 @@ fn gate(a: &[String]) {
         let r = v1::recover_photos(&photos, &o);
         let part = match r {
             Ok(v) => {
-                let (q, pe) = aligned(t.pose, &v.rec.program);
+                let (q, pe, k) = aligned(t.pose, &v.rec.program);
                 let topology_ok = canon::same_topology(&truth, &q);
                 let errors = canon::errors(&truth, &q).unwrap_or_default();
                 let max_error_mm = topology_ok.then(|| errors.iter().fold(0.0f64, |m, e| m.max(e.1)));
@@ -408,6 +675,8 @@ fn gate(a: &[String]) {
                     pla: t.pla,
                     seconds: t0.elapsed().as_secs_f64(),
                     error: None,
+                    ood: t.ood.clone(),
+                    dims: if topology_ok { dims(&truth, &v.rec.fit.prog, k, &v.rec.judge.sigma) } else { Vec::new() },
                 }
             }
             Err(e) => Part {
@@ -429,6 +698,8 @@ fn gate(a: &[String]) {
                 pla: t.pla,
                 seconds: t0.elapsed().as_secs_f64(),
                 error: Some(e),
+                ood: t.ood.clone(),
+                dims: Vec::new(),
             },
         };
         println!(

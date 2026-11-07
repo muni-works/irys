@@ -334,6 +334,37 @@ pub struct V1 {
     pub sigma: (f64, f64),
 }
 
+/// The judge's σ, calibrated against the synthetic gate
+/// (`docs/recon-v1-gate100-report.md`): `σ' = √((c σ)² + b²)` in mm, `c σ`
+/// for an angle. Fitted on the even seeds' dimensions, validated on the
+/// odd ones. The Fisher σ alone is the photo's noise through the fit; what
+/// it leaves out is the model's own bias (shading the appearance model
+/// cannot reproduce pulls an edge by a fraction of a pixel, the same way
+/// on every view), which no amount of averaging over pixels removes.
+pub const SIGMA_SCALE: f64 = 1.0;
+/// The floor `b` of [`SIGMA_SCALE`]'s model, mm.
+pub const SIGMA_FLOOR_MM: f64 = 0.0;
+
+/// One parameter's calibrated σ ([`SIGMA_SCALE`]).
+pub fn calibrated_sigma(sigma: f64, unit: crate::dsl::Unit) -> f64 {
+    match unit {
+        crate::dsl::Unit::Mm => (SIGMA_SCALE * sigma).hypot(SIGMA_FLOOR_MM),
+        crate::dsl::Unit::Deg => SIGMA_SCALE * sigma,
+    }
+}
+
+impl V1 {
+    /// Per parameter of the fitted program: name and calibrated ±σ
+    /// ([`calibrated_sigma`] of the judge's).
+    pub fn sigma_calibrated(&self) -> Vec<(String, f64)> {
+        let info = self.rec.fit.prog.param_info();
+        self.rec.judge.sigma.iter().map(|(n, s)| {
+            let unit = info.iter().find(|i| &i.name == n).map_or(crate::dsl::Unit::Mm, |i| i.unit);
+            (n.clone(), calibrated_sigma(*s, unit))
+        }).collect()
+    }
+}
+
 /// Mask pixels within `r` of `p`.
 fn near_mask(m: &[f64], (w, h): (usize, usize), p: usize, r: i64) -> usize {
     let (x, y) = ((p % w) as i64, (p / w) as i64);

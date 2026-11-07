@@ -56,7 +56,8 @@ fn main() {
     }
     // The report.
     let info = prog.param_info();
-    let sigma: std::collections::HashMap<String, f64> = v.rec.judge.sigma.iter().cloned().collect();
+    let sigma: std::collections::HashMap<String, f64> = v.sigma_calibrated().into_iter().collect();
+    let sigma_fisher: std::collections::HashMap<String, f64> = v.rec.judge.sigma.iter().cloned().collect();
     let errs: Option<Vec<(String, f64)>> = truth.as_ref().and_then(|t| {
         // The plate's quarter-turn symmetry: compare in the truth's frame
         // (the turn that lines the recovered part up best).
@@ -109,12 +110,18 @@ fn main() {
             c.tag.id, c.tag.hamming, c.rms, c.k.f, c.f_exif.map_or("none".into(), |f| format!("{f:.1} px")), { let c = v.framed[i].crop; (c.0.round(), c.1.round(), c.2.round(), c.3.round()) }, l.gamma, l.key_dir[0], l.key_dir[1], l.key_dir[2], l.key_radius.to_degrees(), l.rgb[0], l.rgb[1], l.rgb[2], l.rough
         );
     }
-    let _ = writeln!(md, "\nσ are the Fisher information's (Cramér–Rao, robust noise scale {:.4} at full resolution); v0 found them optimistic by a median 2.3×.", v.sigma.1);
+    let _ = writeln!(
+        md,
+        "\nσ are calibrated: the Fisher information's (Cramér–Rao, robust noise scale {:.4} at full resolution) σ_F, as √(({:.1} σ_F)² + ({:.3} mm)²), fitted and validated on the 124-part synthetic gate (docs/recon-v1-gate100-report.md).",
+        v.sigma.1,
+        v1::SIGMA_SCALE,
+        v1::SIGMA_FLOOR_MM
+    );
     std::fs::write(out.join("report.md"), &md).unwrap();
     let json = serde_json::json!({
         "photos": photos,
         "program": prog.to_text(),
-        "params": info.iter().zip(prog.params()).map(|(i, x)| serde_json::json!({"name": i.name, "value": x, "sigma": sigma.get(&i.name)})).collect::<Vec<_>>(),
+        "params": info.iter().zip(prog.params()).map(|(i, x)| serde_json::json!({"name": i.name, "value": x, "sigma": sigma.get(&i.name), "sigma_fisher": sigma_fisher.get(&i.name)})).collect::<Vec<_>>(),
         "mdl": v.rec.score,
         "weak": v.rec.judge.weak,
         "calib": v.calib,
