@@ -354,12 +354,15 @@ pub struct Lights {
     pub cdf: Vec<f64>,
     /// Total area.
     pub area: f64,
+    /// The placement each triangle belongs to.
+    pub owner: Vec<usize>,
 }
 
 impl Lights {
     fn gather(blas: &[Arc<Bvh<Opaque>>], placements: &[Placement]) -> Self {
         let mut tris = Vec::new();
-        for p in placements {
+        let mut owner = Vec::new();
+        for (pk, p) in placements.iter().enumerate() {
             let o = blas[p.blas].geometry();
             let m = o.mesh();
             for (i, t) in m.triangles().iter().enumerate() {
@@ -367,6 +370,7 @@ impl Lights {
                     continue;
                 }
                 tris.push(t.map(|k| p.to_world.apply_point(&m.positions()[k as usize])));
+                owner.push(pk);
             }
             assert!(
                 (0..o.analytic().len()).all(|k| o.surface(m.len() + k) != Surface::Emitter),
@@ -386,7 +390,12 @@ impl Lights {
                 acc / area
             })
             .collect();
-        Self { tris, cdf, area }
+        Self {
+            tris,
+            cdf,
+            area,
+            owner,
+        }
     }
 
     /// No emitters.
@@ -516,6 +525,9 @@ pub struct LightDraw {
     pub dist: f64,
     /// An emitter, not the environment.
     pub emitter: bool,
+    /// The light parameter it carries ([`crate::lighting`]), or
+    /// [`crate::lighting::NO_KEY`].
+    pub key: u32,
 }
 
 /// The power heuristic (β = 2): the weight of the strategy with pdf `a`
@@ -568,6 +580,9 @@ pub struct Scene {
     pub env_share: f64,
     /// Emitter triangles in world space, for light sampling.
     pub(crate) lights: Lights,
+    /// Differentiable lights ([`crate::lighting`]); `None` is the fixed
+    /// [`Scene::emission`] and [`Scene::env`], bit for bit.
+    pub(crate) lighting: Option<crate::lighting::Lighting>,
     /// Trace the last vertex's BSDF ray too, for emission only (the sky or
     /// an emitter, MIS-weighted, no further vertex). Then a path of `depth`
     /// vertices collects exactly the light of up to `depth` scatterings by
@@ -837,6 +852,7 @@ impl Scene {
             emission: 1.0,
             env_share: 0.5,
             lights,
+            lighting: None,
             complete: false,
             restir: None,
             qmc: false,
@@ -914,6 +930,9 @@ impl Scene {
     /// pick), the other two place the point. `None` when the draw is
     /// degenerate (a grazing emitter, a point on `x`).
     pub fn sample_light(&self, x: Point3, u: [f64; 3]) -> Option<LightDraw> {
+        if let Some(l) = &self.lighting {
+            return self.sample_light_lit(l, x, u);
+        }
         let pe = self.env_pick();
         if u[0] < pe {
             let dir = self.env.sample([u[0] / pe, u[1], u[2]]);
@@ -922,6 +941,7 @@ impl Scene {
                 pdf: pe * self.env.pdf(dir),
                 dist: f64::INFINITY,
                 emitter: false,
+                key: crate::lighting::NO_KEY,
             });
         }
         let (p, n) = self.lights.sample((u[0] - pe) / (1.0 - pe), u[1], u[2]);
@@ -940,11 +960,15 @@ impl Scene {
             pdf,
             dist,
             emitter: true,
+            key: crate::lighting::NO_KEY,
         })
     }
 
     /// The light-sampling pdf (solid angle) of a ray that escaped along `d`.
     pub fn light_pdf_env(&self, d: Vec3) -> f64 {
+        if let Some(l) = &self.lighting {
+            return self.light_pdf_env_lit(l, d);
+        }
         let pe = self.env_pick();
         if pe == 0.0 { 0.0 } else { pe * self.env.pdf(d) }
     }
@@ -1045,6 +1069,7 @@ impl Scene {
             .collect();
         self.tlas = Tlas::build(instances);
         self.lights = Lights::gather(&self.blas, &self.placements);
+        self.refresh_light_sampling();
     }
 
     /// Pixel coordinates (`x` right, `y` down, `[0, w) × [0, h)`) to the
@@ -1393,13 +1418,18 @@ pub const SHADOW_SHORT: f64 = 1e-4;
 /// graph batch (light lanes after the BSDF lanes), so one adjoint
 /// reduction takes both. Diffuse vertices are θ-free: their `C_j` lands in
 /// `L_j` and nothing else.
-fn trace(
+///
+/// With [`Scene::lighting`], the replay also scatters `δL · W · b(λ)` of
+/// every light term into `lgrad` ([`crate::lighting`]); without, `lgrad` is
+/// untouched and may be empty.
+pub(crate) fn trace(
     scene: &Scene,
     theta: &[f64; PARAMS],
     seed: u64,
     k: &mut Kernels,
     replay: Option<(&[f64], &[f64])>,
     grad: &mut [f64; PARAMS],
+    lgrad: &mut [f64],
 ) -> (Vec<f64>, Stats) {
     let n = scene.paths();
     let nw = scene.wavelengths;
@@ -1420,6 +1450,16 @@ fn trace(
     let width = scene.graph_width();
     assert_eq!(k.width, width, "kernels built for another graph width");
     let env = scene.env;
+    let lit = scene.lighting.as_ref();
+    let lrec = lit.is_some() && replay.is_some();
+    if lrec {
+        assert_eq!(lgrad.len(), lit.unwrap().param_count(), "light gradient size");
+    }
+    let env_le = |d: Vec3, lambda: f64| match lit {
+        Some(l) => l.env_le(&env, d, lambda),
+        None => env.radiance(d, lambda),
+    };
+    let mut lkey = vec![crate::lighting::NO_KEY; n];
     let mut paths: Vec<Path> = (0..n)
         .map(|i| {
             let mut rng = scene.path_rng(seed, i);
@@ -1519,7 +1559,14 @@ fn trace(
                     1.0
                 };
                 for k in 0..nw {
-                    p.radiance[k] += p.throughput[k] * env.radiance(d, p.lambda[k]) * w;
+                    p.radiance[k] += p.throughput[k] * env_le(d, p.lambda[k]) * w;
+                }
+                if lrec && let Some((_, dl)) = replay {
+                    let key = lit.unwrap().env_key(d);
+                    for k in 0..nw {
+                        let wt = dl[i * nw + k] * p.throughput[k] * w;
+                        crate::lighting::scatter(lgrad, key, wt, p.lambda[k]);
+                    }
                 }
                 p.alive = false;
                 continue;
@@ -1529,7 +1576,24 @@ fn trace(
                 // A black, one-sided emitter: collect Le from its front and
                 // stop. Against NEE, the light strategy's pdf of this hit is
                 // the area pick's, in solid angle.
-                if nrm.dot(d) < 0.0 {
+                if nrm.dot(d) < 0.0 && let Some(l) = lit {
+                    let e = l.of_placement[ih.payload];
+                    let w = if scene.nee && p.prev_pdf > 0.0 {
+                        mis(
+                            p.prev_pdf,
+                            scene.light_pdf_emitter_lit(l, e, ih.hit.t, nrm.dot(d)),
+                        )
+                    } else {
+                        1.0
+                    };
+                    for k in 0..nw {
+                        p.radiance[k] += p.throughput[k] * l.emitter_le(e, p.lambda[k]) * w;
+                        if lrec && let Some((_, dl)) = replay {
+                            let wt = dl[i * nw + k] * p.throughput[k] * w;
+                            crate::lighting::scatter(lgrad, e, wt, p.lambda[k]);
+                        }
+                    }
+                } else if nrm.dot(d) < 0.0 {
                     let w = if scene.nee && p.prev_pdf > 0.0 {
                         mis(p.prev_pdf, scene.light_pdf_emitter(ih.hit.t, nrm.dot(d)))
                     } else {
@@ -1559,7 +1623,7 @@ fn trace(
                 p.rng.align();
                 let u = [p.rng.uniform(), p.rng.uniform(), p.rng.uniform()];
                 let Some(ld) = scene.sample_light(origin, u) else {
-                    return (Vec3::zeros(), 0.0, 0.0, false, false);
+                    return (Vec3::zeros(), 0.0, 0.0, false, false, crate::lighting::NO_KEY);
                 };
                 let cos = ld.dir.dot(nrm);
                 let lit = cos > 0.0
@@ -1568,14 +1632,12 @@ fn trace(
                         0.0,
                         ld.dist * (1.0 - SHADOW_SHORT),
                     );
-                (ld.dir, cos, ld.pdf, lit, ld.emitter)
+                (ld.dir, cos, ld.pdf, lit, ld.emitter, ld.key)
             });
-            let le = |dir: Vec3, emitter: bool, lambda: f64| {
-                if emitter {
-                    scene.emission
-                } else {
-                    env.radiance(dir, lambda)
-                }
+            let le = |dir: Vec3, emitter: bool, key: u32, lambda: f64| match lit {
+                Some(l) if emitter => l.emitter_le(key, lambda),
+                _ if emitter => scene.emission,
+                _ => env_le(dir, lambda),
             };
             if scene.surface(&ih) == Surface::Diffuse {
                 // Lambertian: cosine sampling, weight = albedo. θ-free.
@@ -1586,14 +1648,22 @@ fn trace(
                     } else {
                         scene.floor_albedo
                     };
-                if let Some((dir, cos, pl, true, emitter)) = nee {
+                if let Some((dir, cos, pl, true, emitter, key)) = nee {
                     let w = mis(pl, cos / std::f64::consts::PI);
                     for k in 0..nw {
                         p.radiance[k] += p.throughput[k] * albedo / std::f64::consts::PI
                             * cos
-                            * le(dir, emitter, p.lambda[k])
+                            * le(dir, emitter, key, p.lambda[k])
                             * w
                             / pl;
+                        if lrec && let Some((_, dl)) = replay {
+                            let wt = dl[i * nw + k] * p.throughput[k] * albedo
+                                / std::f64::consts::PI
+                                * cos
+                                * w
+                                / pl;
+                            crate::lighting::scatter(lgrad, key, wt, p.lambda[k]);
+                        }
                     }
                 }
                 p.rng.align();
@@ -1621,7 +1691,7 @@ fn trace(
             // hero-wavelength MIS weight reduces to `f_k cos / p`.
             let lo = [wo.dot(t), wo.dot(b), wo.dot(nrm)];
             let alpha = scene.frozen_alpha.unwrap_or(theta[0]);
-            if let Some((dir, cos, pl, true, emitter)) = nee
+            if let Some((dir, cos, pl, true, emitter, key)) = nee
                 && lo[2] > 0.0
             {
                 let li = [dir.dot(t), dir.dot(b), cos];
@@ -1635,6 +1705,7 @@ fn trace(
                     s: cos * mis(pl, pb) / pl,
                     emitter,
                 });
+                lkey[i] = key;
                 ball[i] = true;
                 any = true;
             }
@@ -1678,15 +1749,19 @@ fn trace(
             for w in 0..nw {
                 let j = i * nw + w;
                 if let Some(ls) = light[i] {
-                    let le = if ls.emitter {
-                        scene.emission
-                    } else {
-                        env.radiance(ls.dir, p.lambda[w])
+                    let le = match lit {
+                        Some(l) if ls.emitter => l.emitter_le(lkey[i], p.lambda[w]),
+                        _ if ls.emitter => scene.emission,
+                        _ => env_le(ls.dir, p.lambda[w]),
                     };
                     let g = p.throughput[w] * ls.s * le;
                     if let Some((_, dl)) = replay {
                         df[lanes + j] = dl[j] * g;
                         need_adjoint |= df[lanes + j] != 0.0;
+                        if lrec {
+                            let wt = dl[j] * p.throughput[w] * ls.s * f[lanes + j];
+                            crate::lighting::scatter(lgrad, lkey[i], wt, p.lambda[w]);
+                        }
                     }
                     p.radiance[w] += g * f[lanes + j];
                 }
@@ -1732,7 +1807,7 @@ pub fn forward(
     seed: u64,
     k: &mut Kernels,
 ) -> (Vec<f64>, Stats) {
-    trace(scene, theta, seed, k, None, &mut [0.0; PARAMS])
+    trace(scene, theta, seed, k, None, &mut [0.0; PARAMS], &mut [])
 }
 
 /// The replay pass alone: `δθ` given the forward pass's `l` and the loss
@@ -1747,7 +1822,8 @@ pub fn replay(
     dl: &[f64],
 ) -> ([f64; PARAMS], Vec<f64>, Stats) {
     let mut grad = [0.0; PARAMS];
-    let (l2, stats) = trace(scene, theta, seed, k, Some((l, dl)), &mut grad);
+    let mut lgrad = vec![0.0; scene.lighting.as_ref().map_or(0, |l| l.param_count())];
+    let (l2, stats) = trace(scene, theta, seed, k, Some((l, dl)), &mut grad, &mut lgrad);
     (grad, l2, stats)
 }
 

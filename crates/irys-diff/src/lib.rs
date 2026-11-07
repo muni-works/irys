@@ -20,6 +20,7 @@ pub mod ggx;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 pub mod interior;
+pub mod lighting;
 pub mod ir;
 pub mod look;
 pub mod prb;
