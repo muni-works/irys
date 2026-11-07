@@ -54,6 +54,9 @@ struct Params {
     gres2: vec4<u32>,     // records per path, cells, samples a cell needs, 0
     qmc: vec4<u32>,       // phase 3 sampler: (Sobol on, wavelengths by importance, 0, 0)
     rr: vec4<f32>,        // phase 3 Russian roulette: (on, first vertex, survival floor, 0)
+    lgt: vec4<u32>,       // differentiable lighting (`lighting.wgsl`): (on, emitters, map w, map h)
+    lgt2: vec4<u32>,      // (records per path, 0, 0, 0)
+    lgt3: vec4<f32>,      // (map share of environment samples, 0, 0, 0)
 }
 
 const NONE: u32 = 0xffffffffu;
@@ -911,6 +914,9 @@ fn gen(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (guide_training()) {
         g_nrec[i] = 0u;
     }
+    if (lgt_on()) {
+        lcnt[g] = 0u;
+    }
     var s = path_rng(g);
     let cam = pdraws(&s, 3u);
     let lam = lambdas_u(cam.x);
@@ -982,6 +988,22 @@ fn bounce_at(i: u32, last: bool) {
             return;
         }
     }
+    if (hit.prim == NONE && lgt_on()) {
+        var w = 1.0;
+        if (params.nee != 0u && prev_pdf > 0.0) {
+            w = mis(prev_pdf, light_pdf_env_lit(d));
+        }
+        var rec = vec3<f32>(0.0);
+        let frame = (params.base + i) * params.nw;
+        for (var k = 0u; k < params.nw; k = k + 1u) {
+            p.rad[k] = p.rad[k] + p.tp[k] * env_le(d, lam[k]) * w;
+            rec = rec + dl_in[frame + k] * p.tp[k] * w * lcoeffs(lam[k]);
+        }
+        lrec_push(i, env_key(d), rec);
+        p.alive = 0u;
+        paths[i] = p;
+        return;
+    }
     if (hit.prim == NONE) {
         var w = 1.0;
         if (params.nee != 0u && prev_pdf > 0.0) {
@@ -996,6 +1018,25 @@ fn bounce_at(i: u32, last: bool) {
     }
     let x = o + d * hit.t;
     var n = hit_normal(hit, o, d);
+    if (prim_emitter(hit.prim) && lgt_on()) {
+        if (dot(n, d) < 0.0) {
+            let e = inst_emit[hit.inst];
+            var w = 1.0;
+            if (params.nee != 0u && prev_pdf > 0.0) {
+                w = mis(prev_pdf, light_pdf_emitter_lit(e, hit.t, dot(n, d)));
+            }
+            var rec = vec3<f32>(0.0);
+            let frame = (params.base + i) * params.nw;
+            for (var k = 0u; k < params.nw; k = k + 1u) {
+                p.rad[k] = p.rad[k] + p.tp[k] * emit_le(e, lam[k]) * w;
+                rec = rec + dl_in[frame + k] * p.tp[k] * w * lcoeffs(lam[k]);
+            }
+            lrec_push(i, e, rec);
+        }
+        p.alive = 0u;
+        paths[i] = p;
+        return;
+    }
     if (prim_emitter(hit.prim)) {
         // One-sided: the winding's front emits.
         if (dot(n, d) < 0.0) {
@@ -1036,10 +1077,18 @@ fn bounce_at(i: u32, last: bool) {
     // first vertex.
     var lw = 1.0;
     var ldiv = 1.0;
+    var lkey = NONE;
     if (params.nee != 0u) {
         palign(&s);
         let u = pdraws(&s, 3u).xyz;
-        let dr = sample_light(origin, u);
+        var dr: LightDraw;
+        if (lgt_on()) {
+            let lt = sample_light_lit(origin, u);
+            dr = lt.d;
+            lkey = lt.key;
+        } else {
+            dr = sample_light(origin, u);
+        }
         ld = dr.dir;
         lcos = dot(ld, n);
         lpdf = dr.pdf;
@@ -1071,7 +1120,16 @@ fn bounce_at(i: u32, last: bool) {
             bounce_guided(i, &p, &s, x, n, origin, albedo, lit, ld, lcos, lpdf, lem, ldiv, lw);
             return;
         }
-        if (lit) {
+        if (lit && lgt_on()) {
+            let w = mis(lpdf, lcos / PI);
+            var rec = vec3<f32>(0.0);
+            let frame = (params.base + i) * params.nw;
+            for (var k = 0u; k < params.nw; k = k + 1u) {
+                p.rad[k] = p.rad[k] + p.tp[k] * albedo / PI * lcos * lit_le(ld, lem, lkey, lam[k]) * w / ldiv;
+                rec = rec + dl_in[frame + k] * p.tp[k] * albedo / PI * lcos * w / ldiv * lcoeffs(lam[k]);
+            }
+            lrec_push(i, lkey, rec);
+        } else if (lit) {
             let w = mis(lpdf, lcos / PI);
             for (var k = 0u; k < params.nw; k = k + 1u) {
                 p.rad[k] = p.rad[k] + p.tp[k] * albedo / PI * lcos * light_le(ld, lem, lam[k]) * w / ldiv * lw;
@@ -1114,6 +1172,7 @@ fn bounce_at(i: u32, last: bool) {
         cold[2u * i] = vec4<f32>(ld, lcos * mis(lpdf, pb) / ldiv * lw);
     }
     let lkind = select(0.0, 1.0, lem);
+    let lkf = select(0.0, key_f(lkey), lgt_on());
     palign(&s);
     let u = pdraws(&s, 2u).xy;
     let q = roulette(p.o.w, p.d.w, &s);
@@ -1124,7 +1183,7 @@ fn bounce_at(i: u32, last: bool) {
     if (q == 0.0 || li.z <= 0.0 || lo.z <= 0.0 || !(pdf > 0.0) || !(pdf < 3.4e38)) {
         // Dead after this vertex; its light sample still counts.
         if (lane_bits[i] != 0u) {
-            cold[2u * i + 1u] = vec4<f32>(0.0, 0.0, lkind, 0.0);
+            cold[2u * i + 1u] = vec4<f32>(0.0, 0.0, lkind, lkf);
         }
         p.alive = 0u;
         paths[i] = p;
@@ -1136,7 +1195,7 @@ fn bounce_at(i: u32, last: bool) {
     lane_bits[i] = lane_bits[i] | 1u;
     // The roulette's 1/q rides on the pdf `update` divides by; MIS keeps
     // the sampler's own pdf.
-    cold[2u * i + 1u] = vec4<f32>(li.z, pdf * q, lkind, 0.0);
+    cold[2u * i + 1u] = vec4<f32>(li.z, pdf * q, lkind, lkf);
     p.pdf = pdf;
     p.o = vec4<f32>(origin, p.o.w + 1.0);
     p.d = vec4<f32>(normalize(t * li.x + b * li.y + n * li.z), p.d.w / q);
@@ -1253,6 +1312,7 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
     let light_base = slot + select(0u, params.nw, (bits & 1u) != 0u);
     let frame = (params.base + i) * params.nw;
     var live = false;
+    var rec = vec3<f32>(0.0);
     for (var k = 0u; k < params.nw; k = k + 1u) {
         let j = base + k;
         let fj = frame + k;
@@ -1262,7 +1322,14 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             if ((bits & 2u) != 0u) { df_out[light_base + k] = 0.0; }
         }
         // NEE first: C_j joins L_j before the BSDF lane's δf reads it.
-        if ((bits & 2u) != 0u && ls.w > 0.0) {
+        if ((bits & 2u) != 0u && ls.w > 0.0 && lgt_on()) {
+            let g = p.tp[k] * ls.w * lit_le(ls.xyz, bs.z == 1.0, f_key(bs.w), lam[k]);
+            if (params.replay != 0u) {
+                df_out[light_base + k] = dl_in[fj] * g;
+                rec = rec + dl_in[fj] * p.tp[k] * ls.w * f_in[light_base + k] * lcoeffs(lam[k]);
+            }
+            p.rad[k] = p.rad[k] + g * f_in[light_base + k];
+        } else if ((bits & 2u) != 0u && ls.w > 0.0) {
             let g = p.tp[k] * ls.w * light_le(ls.xyz, bs.z == 1.0, lam[k]);
             if (params.replay != 0u) {
                 df_out[light_base + k] = dl_in[fj] * g;
@@ -1277,6 +1344,9 @@ fn update(@builtin(global_invocation_id) gid: vec3<u32>) {
             p.tp[k] = p.tp[k] * (f * bs.x / bs.y);
             live = live || p.tp[k] > 0.0;
         }
+    }
+    if ((bits & 2u) != 0u && ls.w > 0.0 && lgt_on()) {
+        lrec_push(i, f_key(bs.w), rec);
     }
     if (!live) {
         p.alive = 0u;

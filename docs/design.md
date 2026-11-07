@@ -3487,3 +3487,108 @@ by `PlyCloud`.
    1.5 M splats. The classroom stopped growing at ~1 M by step 15 000.
 5. Dense Adam: every splat's moments move every step (torch's behaviour),
    ≈ 1 M × 60 parameters per step on the device.
+
+## Differentiable lighting (2026-11-06)
+
+Removes "the environment is the only emitter" as a limit of the PRB
+renderer. `crates/irys-diff/src/lighting.rs` (CPU f64 reference),
+`src/gpu/lighting.wgsl` (device), `tests/lighting.rs` (gates).
+
+### What is differentiated
+
+Light parameters `φ`: linear-sRGB radiance per **emitter placement** (every
+placement whose tree holds `Surface::Emitter` triangles, in placement order)
+and per texel of a **lat-long environment map** (`EnvMap`, rows from the
+zenith, piecewise constant, added to the analytic sky + vMF sun, which stay
+parameter-free). RGB is lifted onto the conductor's three-hat basis exactly
+as splat colour is (`lift`), so `Le(λ) = Σ_c b_c(λ) φ_c` is linear in `φ`.
+Attach with `Scene::set_lighting(Some(Lighting::new(emitters, map)))`; with
+no lighting attached every code path is phase 3's, bit for bit (each new
+branch is gated, the old expression kept verbatim in the other arm).
+
+### Estimator
+
+Radiance enters each term of a path's `L` once, linearly:
+`term = W · Le_k(λ)`, `W` the throughput times the MIS weight (times
+`f cos / p_L` for a light sample). Light sampling is detached — the pick
+tables are frozen when built (`set_lighting`, `refresh_light_sampling`;
+`lighting_mut` / `set_params` / `GpuPrb::update_lighting` change radiance
+without refreezing) — so
+
+```text
+∂L/∂φ_kc = Σ_{terms on key k} W · b_c(λ),   δφ_kc = Σ_lanes δL · W · b_c(λ)
+```
+
+No BSDF adjoint is involved: the replay that already walks the path knows
+`W` at every light term (escape, emitter hit, light sample at a diffuse or
+conductor vertex — for the conductor, after the eval IR, as `g · f_L`). The
+θ gradient is untouched (test: `δθ` and loss bit-identical with and without
+the light gradient being gathered).
+
+Sampling: emitter triangles by power (area × luminance of the frozen
+radiance, floored at 10⁻³ of the brightest so no emitter is unsampleable),
+pdf per area `w_e / Σ_t A_t w_e(t)`; the map by texel (luminance × solid
+angle, same floor), uniform in solid angle inside the texel; the
+environment pick mixes map and analytic samplers by a power estimate; MIS
+against BSDF sampling by the power heuristic everywhere (phase 2c).
+
+### Determinism (no float atomics)
+
+CPU: an f64 scatter in path order. GPU: the replay (only — gated on
+`params.replay`, feeding nothing that moves a path) appends one record
+`(key as exact f32, Σ_k δL_k W_k b(λ_k))` per light term to the path's own
+slot range (`depth + 2` slots per frame path; at most one light term per
+bounce). The host reduces records in (path, record) order in f64
+(`GpuPrb::replay_lit`). Same bits on every run and for any chunking.
+
+### Gates
+
+Release builds, Apple M4 Max (40-core GPU, Metal via wgpu 30), macOS
+(Darwin 27). Scenes: `cornell_lit` (phase 3's Cornell box, quad radiance
+`[14, 11, 7]`, an 8 × 4 map with one bright "window" texel seen through the
+open front, depth 4, `env_share` 0.3) and `pair_lit` (phase 2c's two
+instanced balls under the map alone, analytic sky and sun off). Target:
+the same scene with red/green × 0.6, blue × 1.4; L2 loss.
+
+| gate | scene | result | bar |
+|---|---|---|---|
+| grey lighting = fixed emission, CPU f64 | Cornell 16², 2 spp | sum identical to 12 digits | 1e-9 per pixel |
+| CPU f64 PRB δφ vs central differences (CRN, frozen tables) | Cornell 12², 2 spp | rel ≤ 7e-8 over 30 params (emitter + texels) | 1e-6 |
+| " | pair 12², 2 spp | rel ≤ 2.3e-9 over every texel param with a gradient | 1e-6 |
+| δθ undisturbed by gathering δφ | Cornell 12² | loss and δθ bit-identical | bitwise |
+| GPU replay `L` = forward `L` | Cornell, pair 48², 4 spp | 36864/36864 lanes | bitwise |
+| GPU δθ, δφ, two replays; one chunk vs several | same | identical bits | bitwise |
+| GPU grey lighting = fixed emission | Cornell 32², 2 spp | 0/8192 lanes > 1e-4 | < 1% |
+| GPU f32 δφ vs CPU f64 δφ (same δL) | Cornell 32², 4 spp | ‖Δ‖/‖δφ‖ 2.1e-7, worst large comp. 2.9e-7 | 2e-2 |
+| " | pair 32², 4 spp | 2.3e-7, 5.7e-7 | 2e-2 |
+| GPU PRB δφ vs GPU central differences (device loss) | Cornell 32², 4 spp | rel ≤ 4.6e-3 (6 params) | 2e-2 |
+| NEE+MIS vs BSDF-only, equal spp, direct light (depth 1 + tail), CPU | Cornell 12², 1 spp, 128 seeds | variance 15.9× lower on lit surfaces; means within 1.5% | ≥ 3× |
+| " GPU | Cornell 32², 2 spp, 48 frames | 17.4× lower; means within 0.1% | ≥ 3× |
+
+The GPU-vs-GPU central-difference residual (≤ 4.6e-3 on dim texel
+parameters) is the f32 device loss differenced at `h = 2 %`, not the
+estimator: the same parameters agree with the CPU f64 gradient to 3e-7.
+Variance is compared on surfaces lit by the lamp; pixels seeing the quad
+directly carry the same antialiasing variance under both strategies. At
+depth 4 the BSDF-sampled indirect bounces dominate both and the ratio
+drops to 1.7×.
+
+Timing (`lit_timing`, ignored test, Cornell 256² × 4 spp, depth 4,
+median of 5): without lighting forward 7.16 ms, replay 12.11 ms; with lighting forward 7.93 ms (+11 %), replay 17.28 ms (+43 %, of which most is the record readback and the f64 host reduction of 262 144 paths × 6 slots).
+
+### Not done, and risks
+
+1. **Emitter pose gradients.** Radiance and texels only. Moving an
+   emitter moves a visibility discontinuity; the existing edge/interior
+   machinery (`vis.rs`, `interior.rs`) differentiates placements of
+   occluders, and an emitter's silhouette and its shadow edges are the same
+   kind of term, but it is not wired to emitter placements here.
+2. Spectrally the parameters are three-hat RGB, as splats: a real measured
+   spectrum is approximated, not represented.
+3. The map is nearest-texel. Bilinear would still be linear in the texels
+   (four keys per term, four records), at 4× the record traffic.
+4. Records cost `paths × (depth + 2) × 16` bytes on the device and a
+   readback per replay; for large frames reduce on the device (a segmented
+   sort by key, or per-key fixed-order trees) instead.
+5. ReSTIR DI and path guiding are refused with lighting attached (their
+   reservoirs and mixture pdfs would need the lit pdfs threaded through).

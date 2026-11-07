@@ -54,6 +54,7 @@ const RESTIR: &str = include_str!("gpu/restir.wgsl");
 const GUIDE: &str = include_str!("gpu/guide.wgsl");
 const RT: &str = include_str!("gpu/rt.wgsl");
 const COMPACT: &str = include_str!("gpu/compact.wgsl");
+const LIGHTING: &str = include_str!("gpu/lighting.wgsl");
 
 mod rt;
 
@@ -126,6 +127,9 @@ struct Params {
     gres2: [u32; 4],
     qmc: [u32; 4],
     rr: [f32; 4],
+    lgt: [u32; 4],
+    lgt2: [u32; 4],
+    lgt3: [f32; 4],
 }
 
 /// The splat compositor's segment start, `EPS / 10` (phase 2b's, unchanged).
@@ -318,6 +322,10 @@ pub struct GpuPrb {
     points: wgpu::Buffer,
     /// Phase 3: emitter triangles (`pack_lights`).
     lights: wgpu::Buffer,
+    /// Differentiable lighting (`lighting.wgsl`): per-emitter radiance,
+    /// emitter by instance record, map texels, map CDFs, replay records and
+    /// their counts.
+    lit: [wgpu::Buffer; 6],
     /// ReSTIR DI: this frame's G-buffer, the previous one's, this frame's
     /// final reservoirs, the previous one's.
     restir: [wgpu::Buffer; 4],
@@ -575,16 +583,64 @@ fn sampler_tables() -> Vec<u32> {
 fn pack_lights(scene: &Scene) -> Vec<[f32; 4]> {
     let l = scene.lights();
     let v = |p: irys_core::Point3, w: f64| [p.x as f32, p.y as f32, p.z as f32, w as f32];
-    let mut out: Vec<[f32; 4]> = l
-        .tris
-        .iter()
-        .zip(&l.cdf)
-        .flat_map(|(t, &c)| [v(t[0], c), v(t[1], 0.0), v(t[2], 0.0)])
-        .collect();
+    let mut out: Vec<[f32; 4]> = match scene.lighting() {
+        // Picked by power, each with its emitter.
+        Some(lt) => l
+            .tris
+            .iter()
+            .zip(lt.tri_cdf.iter().zip(&lt.tri_owner))
+            .flat_map(|(t, (&c, &e))| [v(t[0], c), v(t[1], e as f64), v(t[2], 0.0)])
+            .collect(),
+        None => l
+            .tris
+            .iter()
+            .zip(&l.cdf)
+            .flat_map(|(t, &c)| [v(t[0], c), v(t[1], 0.0), v(t[2], 0.0)])
+            .collect(),
+    };
     if out.is_empty() {
         out = vec![[0.0; 4]; 3];
     }
     out
+}
+
+/// The differentiable-lighting tables (`lighting.wgsl`): per emitter
+/// (rgb, density), emitter per instance record, per texel (rgb, pick
+/// probability), the map's CDFs. Each at least one harmless record.
+fn pack_lighting(scene: &Scene) -> (Vec<[f32; 4]>, Vec<u32>, Vec<[f32; 4]>, Vec<f32>) {
+    let f = |c: [f64; 3], w: f64| [c[0] as f32, c[1] as f32, c[2] as f32, w as f32];
+    let Some(l) = scene.lighting() else {
+        return (vec![[0.0; 4]], vec![NONE], vec![[0.0; 4]], vec![1.0]);
+    };
+    let mut em: Vec<[f32; 4]> = l.emitters.iter().zip(&l.dens).map(|(&c, &d)| f(c, d)).collect();
+    let inst: Vec<u32> = scene
+        .tlas
+        .instances()
+        .iter()
+        .map(|i| l.of_placement[i.payload()])
+        .collect();
+    let mut map: Vec<[f32; 4]> = l
+        .env_map
+        .as_ref()
+        .map(|m| m.texels.iter().zip(&l.texel_p).map(|(&c, &p)| f(c, p)).collect())
+        .unwrap_or_default();
+    let mut cdf: Vec<f32> = l.row_cdf.iter().chain(&l.col_cdf).map(|&c| c as f32).collect();
+    if em.is_empty() {
+        em.push([0.0; 4]);
+    }
+    if map.is_empty() {
+        map.push([0.0; 4]);
+    }
+    if cdf.is_empty() {
+        cdf.push(1.0);
+    }
+    (em, if inst.is_empty() { vec![NONE] } else { inst }, map, cdf)
+}
+
+/// Light-gradient records per frame path: one light term per bounce at most
+/// (a hit, an escape or a light sample), plus the tail and one spare.
+fn records_per_path(scene: &Scene) -> u32 {
+    scene.depth as u32 + 2
 }
 
 /// The device, or why there is none. Tests skip on `Err`.
@@ -670,6 +726,20 @@ impl GpuPrb {
         let geo = init("prims", bytemuck::cast_slice(&geo), 0);
         let points = storage("points", scene.points().map_or(0, |p| p.len() as u64 * 8));
         let lights = init("lights", bytemuck::cast_slice(&pack_lights(scene)), 0);
+        assert!(
+            scene.lighting().is_none() || (scene.restir.is_none() && scene.guide.is_none()),
+            "differentiable lighting with ReSTIR or guiding: not supported"
+        );
+        let (l_em, l_inst, l_map, l_cdf) = pack_lighting(scene);
+        let lit_paths = if scene.lighting().is_some() { scene.paths() as u64 } else { 0 };
+        let lit = [
+            init("light emitters", bytemuck::cast_slice(&l_em), 0),
+            init("light by instance", bytemuck::cast_slice(&l_inst), 0),
+            init("light map", bytemuck::cast_slice(&l_map), 0),
+            init("light map cdf", bytemuck::cast_slice(&l_cdf), 0),
+            storage("light records", lit_paths * records_per_path(scene) as u64 * 16),
+            storage("light record counts", lit_paths * 4),
+        ];
         let qtab = init("sampler tables", bytemuck::cast_slice(&sampler_tables()), 0);
         // ReSTIR DI: G-buffers (three vec4 per slot) and reservoirs (two),
         // this frame's and the previous one's.
@@ -739,7 +809,7 @@ impl GpuPrb {
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("prb wavefront"),
             source: wgpu::ShaderSource::Wgsl(
-                wavefront_src(accel.is_some(), &format!("{RESTIR}\n{GUIDE}\n{COMPACT}\n{}", sobol_const())).into(),
+                wavefront_src(accel.is_some(), &format!("{RESTIR}\n{GUIDE}\n{COMPACT}\n{LIGHTING}\n{}", sobol_const())).into(),
             ),
         });
         let pipe = |entry: &str| {
@@ -790,6 +860,13 @@ impl GpuPrb {
             (24, &ids),
             (25, &geo),
             (40, &lights),
+            (11, &dl),
+            (80, &lit[0]),
+            (81, &lit[1]),
+            (82, &lit[2]),
+            (83, &lit[3]),
+            (84, &lit[4]),
+            (85, &lit[5]),
             (43, &r_a),
             (51, &g_cdf),
             (52, &g_ok),
@@ -819,6 +896,7 @@ impl GpuPrb {
                     (54, &g_nrec),
                     (56, &qtab),
                     (72, &lams),
+                    (85, &lit[5]),
                 ],
             ),
             bind_rt(&pipes[1], &bounce),
@@ -836,6 +914,10 @@ impl GpuPrb {
                     (72, &lams),
                     (61, &lane_off),
                     (62, &lane_top),
+                    (80, &lit[0]),
+                    (82, &lit[2]),
+                    (84, &lit[4]),
+                    (85, &lit[5]),
                 ],
             ),
             bind(
@@ -956,6 +1038,7 @@ impl GpuPrb {
             geo,
             points,
             lights,
+            lit,
             restir: [g_cur, g_prev, r_a, r_prev],
             guide: [g_hist, g_cdf, g_ok, g_cnt],
             grid,
@@ -1059,7 +1142,9 @@ impl GpuPrb {
             },
             light: [
                 scene.lights().tris.len() as f32,
-                scene.env_pick() as f32,
+                scene
+                    .lighting()
+                    .map_or(scene.env_pick(), |l| l.env_pick(scene.env_share)) as f32,
                 scene.lights().area as f32,
                 scene.emission as f32,
             ],
@@ -1082,6 +1167,15 @@ impl GpuPrb {
                 Some(r) => [1.0, r.start as f32, r.floor as f32, 0.0],
                 None => [0.0; 4],
             },
+            lgt: match scene.lighting() {
+                Some(l) => {
+                    let (w, h) = l.env_map.as_ref().map_or((0, 0), |m| (m.width, m.height));
+                    [1, l.emitter_count() as u32, w as u32, h as u32]
+                }
+                None => [0; 4],
+            },
+            lgt2: [records_per_path(scene), 0, 0, 0],
+            lgt3: [scene.lighting().map_or(0.0, |l| l.map_share) as f32, 0.0, 0.0, 0.0],
             restir: match scene.restir {
                 Some(r) => [
                     (r.neighbours.min(9) << 8) | r.radius.min(255),
@@ -1222,6 +1316,7 @@ impl GpuPrb {
         q.write_buffer(&self.ids, 0, bytemuck::cast_slice(&ids));
         q.write_buffer(&self.geo, 0, bytemuck::cast_slice(&geo));
         q.write_buffer(&self.lights, 0, bytemuck::cast_slice(&pack_lights(scene)));
+        self.update_lighting(scene);
         self.layout = layout;
         if let Some(a) = &mut self.accel {
             a.update(self.ctx, scene);
@@ -1349,6 +1444,61 @@ impl GpuPrb {
         let l2 = self.read(&self.l2, self.lanes);
         self.timing.replay = t.elapsed();
         (std::array::from_fn(|p| g[p] as f64), l2)
+    }
+
+    /// Re-upload the differentiable lights after their radiance (or the
+    /// frozen sampling tables) changed. The scene must have the lighting
+    /// shape this wavefront was built with.
+    pub fn update_lighting(&mut self, scene: &Scene) {
+        let (em, inst, map, cdf) = pack_lighting(scene);
+        let q = &self.ctx.queue;
+        for (b, bytes) in self.lit[..4].iter().zip([
+            bytemuck::cast_slice::<_, u8>(&em),
+            bytemuck::cast_slice(&inst),
+            bytemuck::cast_slice(&map),
+            bytemuck::cast_slice(&cdf),
+        ]) {
+            assert!(bytes.len() as u64 <= b.size(), "update_lighting: another lighting shape");
+            q.write_buffer(b, 0, bytes);
+        }
+        q.write_buffer(&self.lights, 0, bytemuck::cast_slice(&pack_lights(scene)));
+    }
+
+    /// [`replay`](Self::replay) with differentiable lighting: `(δθ, δφ,
+    /// replayed L)`, `δφ` in [`Lighting::params`](crate::lighting::Lighting::params)'
+    /// layout. The device appends one record per light term to each path's
+    /// own slots; this reduces them in (path, record) order in f64, so the
+    /// gradient is deterministic without atomics.
+    pub fn replay_lit(
+        &mut self,
+        scene: &Scene,
+        theta: &[f64; PARAMS],
+        seed: u64,
+        dl: &[f64],
+    ) -> ([f64; PARAMS], Vec<f64>, Vec<f32>) {
+        let lt = scene.lighting().expect("no lighting attached");
+        let t = Instant::now();
+        let (g, l2) = self.replay(scene, theta, seed, dl);
+        let n = scene.paths();
+        let r = records_per_path(scene) as usize;
+        let cnt: Vec<u32> = self
+            .read(&self.lit[5], n)
+            .iter()
+            .map(|x| x.to_bits())
+            .collect();
+        let rec = self.read(&self.lit[4], n * r * 4);
+        let mut lg = vec![0.0f64; lt.param_count()];
+        for (p, &c) in cnt.iter().enumerate() {
+            for k in 0..c as usize {
+                let at = 4 * (p * r + k);
+                let key = rec[at] as usize;
+                for ch in 0..3 {
+                    lg[3 * key + ch] += rec[at + 1 + ch] as f64;
+                }
+            }
+        }
+        self.timing.replay = t.elapsed();
+        (g, lg, l2)
     }
 
     /// The image [`gradient_l2`] and [`loss_l2`] score against, linear sRGB
@@ -1697,7 +1847,7 @@ impl GpuEdges {
         let params = uni("edge scene params", std::mem::size_of::<Params>() as u64);
         // The edge sampler's visibility stays on the WGSL walk: one eye ray
         // per edge point, not a frame's worth of bounces.
-        let src = wavefront_src(false, &format!("{RESTIR}\n{GUIDE}\n{EDGES}\n{}", sobol_const()));
+        let src = wavefront_src(false, &format!("{RESTIR}\n{GUIDE}\n{EDGES}\n{LIGHTING}\n{}", sobol_const()));
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("edges"),
             source: wgpu::ShaderSource::Wgsl(src.into()),
