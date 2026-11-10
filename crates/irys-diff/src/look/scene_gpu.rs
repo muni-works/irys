@@ -282,6 +282,31 @@ pub(super) fn pack_material(m: &Material, portal_off: Option<u32>) -> [[f32; 4];
 
 /// The scene module: preamble, scene.wgsl, the guide, the splats (M1: the
 /// sensor kernel appends itself to the same text).
+/// Rewrite every dynamic index of the module constant `name` (an array)
+/// to go through a `var<private>` copy of it.
+///
+/// naga lowers `CONST[i]` with a runtime `i` to a function-local variable
+/// holding the whole array, one per access expression: `SOBOL_T` is 3072
+/// words (12 KB) and its lookup has four accesses, so every inlined sample
+/// draw carried 48 KB of locals. NVIDIA's Vulkan pipeline compiler
+/// (driver 580, RTX 3090) answers `vkCreateComputePipelines` on the `trace`
+/// entry point with `VK_ERROR_UNKNOWN` once enough draws are live, which
+/// wgpu reports as a lost device; every later buffer is then invalid and
+/// the first readback fails with `BufferAsyncError`. A private global with
+/// the constant as its initialiser is indexed by reference, with no copy.
+/// The values are the same, so renders are unchanged.
+pub(super) fn private_table(src: &mut String, name: &str) {
+    let decl = format!("const {name} = ");
+    let Some(i) = src.find(&decl) else { return };
+    let Some(ty_end) = src[i..].find(">(") else { return };
+    let ty = src[i + decl.len()..i + ty_end + 1].to_string();
+    let Some(eol) = src[i..].find('\n') else { return };
+    let var = format!("{name}_V");
+    let indexed = src.replace(&format!("{name}["), &format!("{var}["));
+    let at = i + eol + 1;
+    *src = format!("{}var<private> {var}: {ty} = {name};\n{}", &indexed[..at], &indexed[at..]);
+}
+
 pub(super) fn module_source() -> String {
     format!(
         "enable wgpu_ray_query;\n{}{}\n{SHADER}\n{}\n{SPLAT}",
@@ -727,7 +752,23 @@ impl GpuLook {
         });
         let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("look scene"),
-            source: wgpu::ShaderSource::Wgsl(module_source().into()),
+            source: wgpu::ShaderSource::Wgsl({
+                // diagnostics: dump the assembled source, or load an edited copy
+                let mut src = module_source();
+                // Off Metal, index the Sobol' table through a private global
+                // ([`private_table`]): NVIDIA's Vulkan compiler fails the
+                // megakernel otherwise.
+                if dev.adapter_info().backend != wgpu::Backend::Metal {
+                    private_table(&mut src, "SOBOL_T");
+                }
+                if let Ok(p) = std::env::var("IRYS_LOOK_WGSL_DUMP") {
+                    std::fs::write(p, &src).ok();
+                }
+                if let Ok(p) = std::env::var("IRYS_LOOK_WGSL") {
+                    src = std::fs::read_to_string(p).expect("IRYS_LOOK_WGSL");
+                }
+                src.into()
+            }),
         });
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("look"),

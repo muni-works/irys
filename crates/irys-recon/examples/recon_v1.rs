@@ -67,7 +67,24 @@ fn seeds(a: &[String]) -> std::ops::Range<u64> {
     }
 }
 
+struct StderrLog;
+impl log::Log for StderrLog {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::max_level()
+    }
+    fn log(&self, r: &log::Record) {
+        if self.enabled(r.metadata()) {
+            eprintln!("[{}] {}: {}", r.level(), r.target(), r.args());
+        }
+    }
+    fn flush(&self) {}
+}
+
 fn main() {
+    if std::env::var("IRYS_LOG").is_ok() {
+        log::set_logger(&StderrLog).ok();
+        log::set_max_level(if std::env::var("IRYS_LOG").is_ok_and(|v| v == "debug") { log::LevelFilter::Debug } else { log::LevelFilter::Warn });
+    }
     let (cmd, a) = args();
     match cmd.as_str() {
         "render" => render(&a),

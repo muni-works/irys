@@ -157,6 +157,16 @@ impl GpuContext {
             eprintln!("WebGPU uncaptured error: {err}");
         }));
 
+        // A lost device invalidates every later resource; say why (a driver
+        // reset, a compute pass that ran too long, out of memory).
+        #[cfg(not(target_arch = "wasm32"))]
+        device.set_device_lost_callback(|reason, msg| {
+            eprintln!("WebGPU device lost: {reason:?}: {msg}");
+        });
+        if std::env::var("IRYS_GPU_INFO").is_ok() {
+            eprintln!("adapter: {:?}", adapter.get_info());
+        }
+
         Ok(GpuContext { device, queue })
     }
 

@@ -1126,6 +1126,7 @@ dependencies = [
  "kamadak-exif",
  "kornia-apriltag",
  "kornia-image",
+ "log",
  "rayon",
  "serde",
  "serde_json",
