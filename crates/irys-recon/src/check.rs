@@ -111,53 +111,61 @@ pub fn check(v: &V1) -> Check {
     let size = t.size;
     let huber = 1.5;
     let rho = |d: f64| crate::look::huber_rho(d, huber);
+    // One render of the recovered program under the final appearance, against the final target
+    // and noise: the search's own residual can belong to an earlier appearance and target.
+    let Ok(e) = Fitter::with_sigma2(v.setup.clone(), t.clone(), 1.0).eval(&fit.prog, false) else {
+        return Check { excess: f64::INFINITY, ..Check::default() }.decide();
+    };
+    let sn = v.sigma.1.max(1e-9);
     // residual excess
     let (mut on, mut non, mut off, mut noff) = (0.0, 0.0, 0.0, 0.0);
-    for (vi, r) in fit.residual.iter().enumerate() {
+    for vi in 0..e.img.len() {
         let mask: Vec<bool> = t.mask[vi].iter().map(|&m| m > 0.5).collect();
         let near = dilate(&mask, size, 3);
         let far = dilate(&mask, size, 12);
-        for p in 0..r.len() {
+        for p in 0..e.img[vi].len() {
             let wt = t.w(vi, p);
             if wt <= 0.0 {
                 continue;
             }
+            let r = (e.img[vi][p] - t.img[vi][p]) / sn;
             if near[p] {
-                on += wt * rho(r[p]);
+                on += wt * rho(r);
                 non += wt;
             } else if !far[p] {
-                off += wt * rho(r[p]);
+                off += wt * rho(r);
                 noff += wt;
             }
         }
     }
     let excess = if non > 0.0 && noff > 0.0 && off > 0.0 { (on / non) / (off / noff) } else { 1.0 };
     // silhouette offset
-    let mut outline_px = 0.0;
-    if let Ok(e) = Fitter::with_sigma2(v.setup.clone(), t.clone(), 1.0).eval(&fit.prog, false) {
-        let (mut disagree, mut perim) = (0.0, 0.0);
-        for vi in 0..e.cov.len() {
-            let (w, h) = size;
-            let m = &t.mask[vi];
-            for p in 0..m.len() {
-                if t.w(vi, p) <= 0.0 {
-                    continue;
-                }
-                disagree += (e.cov[vi][p] - m[p]).abs();
-                let (x, y) = (p % w, p / w);
-                if x + 1 < w && y + 1 < h && ((m[p] > 0.5) != (m[p + 1] > 0.5) || (m[p] > 0.5) != (m[p + w] > 0.5)) {
-                    perim += 1.0;
-                }
+    let (mut disagree, mut perim) = (0.0, 0.0);
+    for vi in 0..e.cov.len() {
+        let (w, h) = size;
+        let m = &t.mask[vi];
+        for p in 0..m.len() {
+            if t.w(vi, p) <= 0.0 {
+                continue;
+            }
+            disagree += (e.cov[vi][p] - m[p]).abs();
+            let (x, y) = (p % w, p / w);
+            if x + 1 < w && y + 1 < h && ((m[p] > 0.5) != (m[p + 1] > 0.5) || (m[p] > 0.5) != (m[p + w] > 0.5)) {
+                perim += 1.0;
             }
         }
-        outline_px = if perim > 0.0 { disagree / perim } else { 0.0 };
     }
+    let outline_px = if perim > 0.0 { disagree / perim } else { 0.0 };
     // unexplained blob
     let blob_mm = v
         .setup
         .photo
         .as_ref()
-        .map(|rig| crate::photo::blobs(fit, rig).iter().map(|b| (b.r * b.half_len.max(b.r)).sqrt()).fold(0.0, f64::max))
+        .map(|rig| {
+            let mut f = fit.clone();
+            f.residual = e.img.iter().zip(&t.img).enumerate().map(|(vi, (a, b))| a.iter().zip(b).enumerate().map(|(p, (x, y))| if t.w(vi, p) > 0.0 { (x - y) / sn } else { 0.0 }).collect()).collect();
+            crate::photo::blobs(&f, rig).iter().map(|b| (b.r * b.half_len.max(b.r)).sqrt()).fold(0.0, f64::max)
+        })
         .unwrap_or(0.0);
     // finalist margin
     let mut tot = finalist_totals(v);
