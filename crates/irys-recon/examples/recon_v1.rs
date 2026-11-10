@@ -175,14 +175,40 @@ fn render(a: &[String]) {
     let pla = [[0.85, 0.28, 0.04], [0.05, 0.18, 0.65], [0.65, 0.05, 0.06], [0.08, 0.45, 0.15], [0.80, 0.62, 0.04], [0.35, 0.08, 0.45]];
     let views: u64 = opt(a, "--views", 1u64);
     let ood_mode = a.iter().any(|x| x == "--ood");
+    // `--cover`: clean frames (no defocus, noise or JPEG) of the part's first
+    // view for the feature-amplitude blend: the part without its loose holes
+    // and counterbores, then with each alternative of
+    // `amp::hole_or_counterbore` alone, at one exposure and one sampler
+    // seed; each alternative is saved as the crop where it differs from the
+    // base, with where it sits in the frame (`<seed>-cover.json`).
+    let cover = a.iter().any(|x| x == "--cover");
     for seed in seeds(a) {
-      for k in 0..views {
+      let truth0 = if ood_mode { ood_program(seed).0 } else { generate::program(seed) };
+      let alts = if cover { irys_recon::amp::hole_or_counterbore(&truth0) } else { None };
+      let variants: Vec<Option<usize>> = match &alts {
+          Some((p, _, _)) => std::iter::once(None).chain((0..p.options.len()).map(Some)).collect(),
+          None => vec![None],
+      };
+      let mut cover_expo: Option<f64> = None;
+      let mut cover_base: Vec<u8> = Vec::new();
+      let mut cover_meta: Vec<serde_json::Value> = Vec::new();
+      for variant in variants {
+      for k in 0..(if cover { 1 } else { views }) {
         // Every view redraws the same scene (same generator, same order);
         // views after the first only move the camera, around the pair.
-        let out = if views > 1 { out.join(format!("v{k}")) } else { out.clone() };
+        let out = if views > 1 && !cover { out.join(format!("v{k}")) } else { out.clone() };
         std::fs::create_dir_all(&out).unwrap();
         let mut rng = Mix(seed * 7919 + 13);
         let (truth, ood) = if ood_mode { let (p, k) = ood_program(seed); (p, Some(k)) } else { (generate::program(seed), None) };
+        let truth = match (&alts, variant) {
+            (Some((p, _, _)), None) => p.base.clone(),
+            (Some((p, _, _)), Some(i)) => {
+                let mut q = p.base.clone();
+                q.features.push(p.options[i].clone());
+                q
+            }
+            _ => truth,
+        };
         let solid = truth.build().expect("gate parts build");
         let (lp, lt) = geom::mesh(&solid);
         // Where the part stands: beside the tag, clear of it.
@@ -210,6 +236,21 @@ fn render(a: &[String]) {
         let at = [mid[0] + (rng.uniform() - 0.5) * 20.0, mid[1] + (rng.uniform() - 0.5) * 20.0, 0.0];
         let f35 = 26u16;
         let f_px = f35 as f64 / 36f64.hypot(24.0) * (size.0 as f64).hypot(size.1 as f64);
+        // `--cover`: the same camera position, turned to the part and zoomed
+        // (`--zoom`), the part `--shift` of the frame's width right of centre.
+        let (at, f_px) = if cover {
+            let f_px = f_px * opt(a, "--zoom", 1.0f64);
+            let c = [pose[0], pose[1], truth.h / 2.0];
+            let fw = norm(sub(c, eye));
+            let rt = norm(cross(fw, [0.0, 0.0, 1.0]));
+            let d = dot(sub(c, eye), fw);
+            let off = opt(a, "--shift", 0.0f64) * size.0 as f64 / f_px * d;
+            let off_v = opt(a, "--shift-up", 0.0f64) * size.1 as f64 / f_px * d;
+            let upv = cross(rt, fw);
+            ([c[0] - rt[0] * off - upv[0] * off_v, c[1] - rt[1] * off - upv[1] * off_v, c[2] - rt[2] * off - upv[2] * off_v], f_px)
+        } else {
+            (at, f_px)
+        };
         let tan_half = size.1 as f64 / 2.0 / f_px;
         // The world the renderer sees is the tag frame turned by `turn`, so
         // the captured environment lands at a random azimuth.
@@ -287,6 +328,71 @@ fn render(a: &[String]) {
         if nan > 0 {
             eprintln!("seed {seed}: {nan} non-finite samples zeroed");
         }
+        if cover {
+            let mut lum: Vec<f64> = lin.chunks_exact(3).map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
+            lum.sort_by(f64::total_cmp);
+            let expo = *cover_expo.get_or_insert(0.9 / lum[lum.len() * 99 / 100].max(1e-6));
+            let px: Vec<u8> = lin.iter().map(|&x| srgb8(x * expo)).collect();
+            // where a part-frame point lands in the frame
+            let f_pix = f_px;
+            let project = |p: [f64; 3]| -> [f64; 2] {
+                let (sy, cy) = pose[2].to_radians().sin_cos();
+                let world = rz(turn, [cy * p[0] - sy * p[1] + pose[0], sy * p[0] + cy * p[1] + pose[1], p[2]]);
+                let d = sub(world, e_r);
+                let z = dot(d, fwd);
+                [w as f64 / 2.0 + dot(d, right) / z * f_pix, h as f64 / 2.0 - dot(d, up) / z * f_pix]
+            };
+            match variant {
+                None => {
+                    let img = image::RgbImage::from_raw(w as u32, h as u32, px.clone()).unwrap();
+                    let mut buf = Vec::new();
+                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 93).encode_image(&img).unwrap();
+                    std::fs::write(out.join(format!("{seed}-base.jpg")), buf).unwrap();
+                    cover_base = px;
+                }
+                Some(i) => {
+                    // the crop where this alternative differs from the base, feathered at its edge
+                    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
+                    for y in 0..h {
+                        for x in 0..w {
+                            let o = (y * w + x) * 3;
+                            if (0..3).any(|c| px[o + c].abs_diff(cover_base[o + c]) > 10) {
+                                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+                            }
+                        }
+                    }
+                    let pad = 28usize;
+                    let (x0, y0, x1, y1) = (x0.saturating_sub(pad), y0.saturating_sub(pad), (x1 + pad).min(w - 1), (y1 + pad).min(h - 1));
+                    let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
+                    let crop = image::RgbaImage::from_fn(cw as u32, ch as u32, |x, y| {
+                        let (x, y) = (x as usize, y as usize);
+                        let o = ((y0 + y) * w + x0 + x) * 3;
+                        let edge = x.min(y).min(cw - 1 - x).min(ch - 1 - y) as f64;
+                        let t = (edge / 16.0).clamp(0.0, 1.0);
+                        image::Rgba([px[o], px[o + 1], px[o + 2], (255.0 * t * t * (3.0 - 2.0 * t) + 0.5) as u8])
+                    });
+                    crop.save(out.join(format!("{seed}-opt{i}.png"))).unwrap();
+                    let f = &alts.as_ref().unwrap().0.options[i];
+                    let fp = f.params();
+                    let (kind, r) = match f {
+                        irys_recon::dsl::Feature::Hole { r, .. } => ("hole", *r),
+                        irys_recon::dsl::Feature::Counterbore { cr, .. } => ("counterbore", *cr),
+                        _ => ("other", 0.0),
+                    };
+                    let c = project([fp[0], fp[1], truth.h]);
+                    let rim: Vec<[f64; 2]> = (0..48).map(|j| { let t = j as f64 / 48.0 * std::f64::consts::TAU; project([fp[0] + r * t.cos(), fp[1] + r * t.sin(), truth.h]) }).collect();
+                    cover_meta.push(serde_json::json!({ "option": i, "kind": kind, "params": fp, "radius_mm": r, "crop": [x0, y0, cw, ch], "centre": c, "rim": rim }));
+                }
+            }
+            println!("seed {seed} cover variant {variant:?}: {:.1}s", t0.elapsed().as_secs_f64());
+            let (p, _, groups) = alts.as_ref().unwrap();
+            let outline: Vec<[f64; 2]> = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].iter().map(|c| project([c[0] * truth.w, c[1] * truth.d, truth.h])).collect();
+            std::fs::write(out.join(format!("{seed}-cover.json")), serde_json::to_string_pretty(&serde_json::json!({
+                "seed": seed, "size": [w, h], "truth": truth0.to_text(), "base": p.base.to_text(), "groups": groups, "options": cover_meta, "plate_top": outline,
+                "pla": colour, "env": env_name,
+            })).unwrap()).unwrap();
+            continue;
+        }
         lin = irys_recon::fit::blur(&lin, size, 3, 0.7);
         let mut lum: Vec<f64> = lin.chunks_exact(3).map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
         lum.sort_by(f64::total_cmp);
@@ -331,6 +437,7 @@ fn render(a: &[String]) {
         };
         std::fs::write(out.join(format!("{seed}.json")), serde_json::to_string_pretty(&t).unwrap()).unwrap();
         println!("seed {seed} view {k}: {:.1}s, pose ({:.1}, {:.1}, {:.1}°), el {:.0}°, {env_name}", t0.elapsed().as_secs_f64(), pose[0], pose[1], pose[2], el);
+      }
       }
     }
 }
@@ -468,6 +575,10 @@ fn ood_program(seed: u64) -> (Program, &'static str) {
         return (c, kind);
     }
     unreachable!()
+}
+
+fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
 fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {

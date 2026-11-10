@@ -123,12 +123,48 @@ fn gate_part(dir: &str, seed: u64) {
     report(&format!("c-{seed}"), &r, summary);
 }
 
+#[derive(serde::Deserialize)]
+struct TruthPose {
+    program: String,
+    pose: [f64; 3],
+}
+
+/// (d): the fit behind the paper's web cover. v1 runs on the part's three
+/// photos for the cameras, the appearance and the noise; then the *true*
+/// program at its true pose has every loose hole and counterbore relaxed
+/// into its pair (`amp::hole_or_counterbore`) at equal amplitudes, and the
+/// trace of the fit is written out.
+fn cover_trace(dir: &str, seed: u64) {
+    let dir = PathBuf::from(dir);
+    let t: TruthPose = serde_json::from_str(&std::fs::read_to_string(dir.join("v0").join(format!("{seed}.json"))).unwrap()).unwrap();
+    let mut truth = Program::from_text(&t.program).unwrap();
+    truth.pose = Some(t.pose);
+    let photos: Vec<_> = (0..3).map(|k| v1::load(&dir.join(format!("v{k}")).join(format!("{seed}.jpg"))).unwrap()).collect();
+    let mut o = v1::V1Options::default();
+    o.fd_occluded = false;
+    let v = v1::recover_photos(&photos, &o).unwrap();
+    println!("truth:\n{}\nv1 recovered:\n{}", truth.to_text(), v.rec.fit.prog.to_text());
+    let (prob, a0, groups) = amp::hole_or_counterbore(&truth).expect("a hole or a counterbore");
+    let ao = amp::Options { stages: amp::long_stages(), huber: Some(o.huber), groups: groups.clone(), ..amp::Options::default() };
+    let t1 = std::time::Instant::now();
+    let r = amp::fit(&v.setup, &v.target, v.sigma.1 * v.sigma.1, &prob, &a0, &ao).unwrap();
+    let secs = t1.elapsed().as_secs_f64();
+    let topo = canon::same_topology(&truth, &r.program);
+    println!("(d) seed {seed} a={:?} topology_ok={topo} {secs:.0}s", r.a);
+    let kinds: Vec<&str> = prob.options.iter().map(|f| f.kind()).collect();
+    report(&format!("d-{seed}"), &r, serde_json::json!({
+        "truth": truth.to_text(), "v1": v.rec.fit.prog.to_text(), "seconds": secs, "topology_ok": topo,
+        "groups": groups, "kinds": kinds, "a0": a0, "start": prob.options.iter().map(|f| f.params()).collect::<Vec<_>>(),
+    }));
+}
+
 fn main() {
     let a: Vec<String> = std::env::args().skip(1).collect();
     match a.first().map(|s| s.as_str()) {
         Some("a") => synthetic(true),
         Some("b") => synthetic(false),
         Some("c") => gate_part(&a[1], a[2].parse().unwrap()),
+        Some("d") => cover_trace(&a[1], a[2].parse().unwrap()),
         _ => eprintln!("recon_amp a | b | c DIR SEED"),
     }
 }
