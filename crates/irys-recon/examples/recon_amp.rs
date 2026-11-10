@@ -51,7 +51,12 @@ fn synthetic(with_hole: bool) {
     let start = Feature::Hole { x: 10.0, y: -3.0, r: 3.0 };
     let prob = Problem { base: plate(), options: vec![start] };
     let t0 = std::time::Instant::now();
-    let r = amp::fit(&setup, &tg, sigma2, &prob, &[0.5], &amp::Options::default()).unwrap();
+    // AMP_LONG=1: a longer anneal (to 1e5 nats)
+    let mut ao = amp::Options::default();
+    if std::env::var("AMP_LONG").is_ok() {
+        ao.stages = vec![(0.0, 12), (10.0, 6), (100.0, 6), (1000.0, 6), (1e4, 6), (1e5, 6)];
+    }
+    let r = amp::fit(&setup, &tg, sigma2, &prob, &[0.5], &ao).unwrap();
     let secs = t0.elapsed().as_secs_f64();
     let a = r.a[0];
     let (pass, err) = if with_hole {
@@ -63,7 +68,8 @@ fn synthetic(with_hole: bool) {
         (a < 0.01, None)
     };
     println!("{} a={a:.4} max_dim_err={err:?} pass={pass} {secs:.0}s sigma={:.4}", if with_hole { "(a)" } else { "(b)" }, sigma2.sqrt());
-    report(if with_hole { "a" } else { "b" }, &r, serde_json::json!({ "pass": pass, "max_dim_err_mm": err, "seconds": secs, "truth": truth.to_text() }));
+    let tag = if std::env::var("AMP_LONG").is_ok() { "-long" } else { "" };
+    report(&format!("{}{tag}", if with_hole { "a" } else { "b" }), &r, serde_json::json!({ "pass": pass, "max_dim_err_mm": err, "seconds": secs, "truth": truth.to_text() }));
 }
 
 #[derive(serde::Deserialize)]
