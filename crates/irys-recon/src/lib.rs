@@ -11,6 +11,7 @@
 //! - [`mdl`]: the score and the judge (Fisher information).
 //! - [`search`]: the outer loop and the `Proposer` seam.
 
+pub mod amp;
 pub mod canon;
 pub mod dsl;
 pub mod export;

@@ -39,3 +39,7 @@ name = "recon_v0"
 [[example]]
 name = "recon_v1"
 required-features = ["gpu"]
+
+[[example]]
+name = "recon_amp"
+required-features = ["gpu"]
