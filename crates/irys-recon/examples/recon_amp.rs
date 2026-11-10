@@ -93,18 +93,26 @@ fn gate_part(dir: &str, seed: u64) {
     let t_v1 = t0.elapsed().as_secs_f64();
     let rec = v.rec.fit.prog.clone();
     println!("truth:\n{}\nv1 recovered ({t_v1:.0}s):\n{}", truth.to_text(), rec.to_text());
-    let mut summary = serde_json::json!({ "truth": truth.to_text(), "v1": rec.to_text(), "v1_seconds": t_v1 });
-    let Some(ci) = rec.features.iter().position(|f| matches!(f, Feature::Counterbore { .. })) else {
-        println!("no counterbore in v1's program; nothing to choose");
-        summary["note"] = "no counterbore in v1 program".into();
-        report(&format!("c-{seed}"), &amp::AmpFit { a: vec![], base: rec.clone(), options: vec![], program: rec, lengths: vec![], trace: vec![], evals: 0 }, summary);
-        return;
+    let mut summary: serde_json::Value = serde_json::json!({ "truth": truth.to_text(), "v1": rec.to_text(), "v1_seconds": t_v1 });
+    // The alternative pair at one place: v1's counterbore and a hole of its outer radius; or, if
+    // this run's v1 found the hole, that hole and the counterbore the gate found on 3016
+    // (inner radius 2.105/3.8 = 0.554 R, depth 7.94/15.9 = 0.5 h).
+    let (ci, hole, cb) = if let Some(ci) = rec.features.iter().position(|f| matches!(f, Feature::Counterbore { .. })) {
+        let Feature::Counterbore { x, y, cr, .. } = rec.features[ci].clone() else { unreachable!() };
+        (ci, Feature::Hole { x, y, r: cr }, rec.features[ci].clone())
+    } else {
+        let ci = (0..rec.features.len()).filter(|&i| matches!(rec.features[i], Feature::Hole { .. }))
+            .max_by(|&i, &j| rec.features[i].params()[2].total_cmp(&rec.features[j].params()[2])).expect("a hole");
+        let Feature::Hole { x, y, r } = rec.features[ci].clone() else { unreachable!() };
+        summary["note"] = "v1 found the hole this run; counterbore alternative built from the gate's reading".into();
+        (ci, Feature::Hole { x, y, r }, Feature::Counterbore { x, y, r: 0.554 * r, cr: r, cd: 0.5 * rec.h })
     };
-    let Feature::Counterbore { x, y, r: _, cr, cd: _ } = rec.features[ci].clone() else { unreachable!() };
     let mut base = rec.clone();
     base.features.remove(ci);
-    let prob = Problem { base, options: vec![Feature::Hole { x, y, r: cr }, rec.features[ci].clone()] };
-    let ao = amp::Options { huber: Some(o.huber), exclusive: true, ..amp::Options::default() };
+    println!("alternatives: {hole:?} vs {cb:?}");
+    let prob = Problem { base, options: vec![hole, cb] };
+    let mut ao = amp::Options { huber: Some(o.huber), exclusive: true, ..amp::Options::default() };
+    ao.stages = vec![(0.0, 12), (10.0, 6), (100.0, 6), (1000.0, 6), (1e4, 6), (1e5, 6)];
     let t1 = std::time::Instant::now();
     let r = amp::fit(&v.setup, &v.target, v.sigma.1 * v.sigma.1, &prob, &[0.5, 0.5], &ao).unwrap();
     let secs = t1.elapsed().as_secs_f64();
