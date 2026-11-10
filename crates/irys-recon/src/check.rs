@@ -19,7 +19,13 @@
 //! - **finalist margin**: how many nats separate the winning program from the runner-up among
 //!   the finalists refitted at full resolution. A small margin is a coin toss the score made.
 //!
-//! [`check`] measures all four and [`Check::flag`] sets a flag when any passes its threshold.
+//! - **too few photographs**: one photograph cannot rule out a hole near an edge it sees at a
+//!   grazing angle, or a plate edge it barely sees. The recovery can explain such a photograph
+//!   perfectly with the wrong part (synthetic part 3000: the plate 2.15 mm short and its hole
+//!   missed, a clean residual, every σ ≤ 0.11 mm), so no residual test can catch it. On the 20
+//!   development parts one photograph put 6 within 1 mm and three photographs 15.
+//!
+//! [`check`] measures all of these and [`Check::flag`] sets a flag when any passes its threshold.
 //! The thresholds are fitted on half of a synthetic gate and reported on the other half
 //! (`docs/recon-check.md`); they are constants here, not options.
 
@@ -34,6 +40,8 @@ pub const MAX_OUTLINE_PX: f64 = 0.9;
 pub const MAX_BLOB_MM: f64 = 1.5;
 /// Finalist margin, nats, below which the answer is flagged.
 pub const MIN_MARGIN_NATS: f64 = 20.0;
+/// Fewer photographs than this flag the answer.
+pub const MIN_VIEWS: usize = 3;
 
 /// What the check measured, and whether it flags the answer.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
@@ -46,6 +54,8 @@ pub struct Check {
     pub blob_mm: f64,
     /// Score gap from the winner to the runner-up finalist, nats (`None`: one finalist).
     pub margin_nats: Option<f64>,
+    /// Photographs the recovery used.
+    pub views: usize,
     /// Which tests failed.
     pub reasons: Vec<String>,
     /// Whether the answer should not be trusted.
@@ -56,6 +66,9 @@ impl Check {
     /// Set `reasons` and `flag` from the measurements and the thresholds.
     pub fn decide(mut self) -> Self {
         let mut r = Vec::new();
+        if self.views < MIN_VIEWS {
+            r.push(format!("{} photograph{}: a hole near an edge or a barely seen side can be missed; take {MIN_VIEWS}", self.views, if self.views == 1 { "" } else { "s" }));
+        }
         if self.excess > MAX_EXCESS {
             r.push(format!("residual on the part is {:.1}x the table's", self.excess));
         }
@@ -171,5 +184,5 @@ pub fn check(v: &V1) -> Check {
     let mut tot = finalist_totals(v);
     tot.sort_by(f64::total_cmp);
     let margin_nats = (tot.len() >= 2).then(|| tot[1] - tot[0]);
-    Check { excess, outline_px, blob_mm, margin_nats, reasons: Vec::new(), flag: false }.decide()
+    Check { excess, outline_px, blob_mm, margin_nats, views: e.img.len(), reasons: Vec::new(), flag: false }.decide()
 }
