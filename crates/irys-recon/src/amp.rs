@@ -50,11 +50,14 @@ pub struct Options {
     /// counterbore at one place): their amplitudes are kept on the simplex
     /// `Σ a_k ≤ 1`.
     pub exclusive: bool,
+    /// Sets of options that are alternatives for one feature; each set's
+    /// amplitudes are kept on `Σ a_k ≤ 1`.
+    pub groups: Vec<Vec<usize>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Self { stages: vec![(0.0, 12), (10.0, 6), (100.0, 6), (1000.0, 6)], length_weight: 1.0, huber: None, freeze_below: 0.02, exclusive: false }
+        Self { stages: vec![(0.0, 12), (10.0, 6), (100.0, 6), (1000.0, 6)], length_weight: 1.0, huber: None, freeze_below: 0.02, exclusive: false, groups: Vec::new() }
     }
 }
 
@@ -313,10 +316,12 @@ pub fn fit(setup: &Setup, target: &Target, sigma2: f64, prob: &Problem, a0: &[f6
                     continue;
                 };
                 let mut tn: Vec<f64> = (0..n).map(|c| (th[c] + delta[c]).clamp(lo[c], hi[c])).collect();
-                if o.exclusive {
-                    let sum: f64 = (0..s.options.len()).map(|k| tn[l.a(k)]).sum();
+                let all: Vec<usize> = (0..s.options.len()).collect();
+                let groups: Vec<&[usize]> = if o.exclusive { vec![&all[..]] } else { o.groups.iter().map(|g| &g[..]).collect() };
+                for g in groups {
+                    let sum: f64 = g.iter().map(|&k| tn[l.a(k)]).sum();
                     if sum > 1.0 {
-                        for k in 0..s.options.len() {
+                        for &k in g {
                             tn[l.a(k)] /= sum;
                         }
                     }
@@ -361,4 +366,69 @@ pub fn fit(setup: &Setup, target: &Target, sigma2: f64, prob: &Problem, a0: &[f6
         }
     }
     Ok(AmpFit { a: s.a, base: s.base, options: s.options, program, lengths, trace, evals })
+}
+
+/// The anneal used for finals: to 1e5 nats (a partial feature can absorb
+/// more residual than its own length; see `examples/recon_amp` (b)).
+pub fn long_stages() -> Vec<(f64, usize)> {
+    vec![(0.0, 12), (10.0, 6), (100.0, 6), (1000.0, 6), (1e4, 6), (1e5, 6)]
+}
+
+/// A counterbore alternative for a hole of radius `r` in a plate of height
+/// `h`: outer radius `r`, inner `0.55 r`, depth `0.4 h` (the shape of the
+/// wrong reading on development part 3016).
+pub const CB_INNER: f64 = 0.55;
+/// Its depth as a fraction of the plate height.
+pub const CB_DEPTH: f64 = 0.4;
+
+/// The relaxation of a recovered program's hole-or-counterbore choices:
+/// every loose `Hole` becomes the pair {that hole, a counterbore of its
+/// radius}, every `Counterbore` the pair {a hole of its outer radius, that
+/// counterbore}, each pair at 0.5/0.5 on its own simplex; everything else
+/// stays in the base. `None` when the program has neither.
+pub fn hole_or_counterbore(prog: &Program) -> Option<(Problem, Vec<f64>, Vec<Vec<usize>>)> {
+    let mut base = prog.clone();
+    base.features.retain(|f| !matches!(f, Feature::Hole { .. } | Feature::Counterbore { .. }));
+    let mut options = Vec::new();
+    let mut a0 = Vec::new();
+    let mut groups = Vec::new();
+    for f in &prog.features {
+        let (h, c) = match *f {
+            Feature::Hole { x, y, r } => (f.clone(), Feature::Counterbore { x, y, r: CB_INNER * r, cr: r, cd: CB_DEPTH * prog.h }),
+            Feature::Counterbore { x, y, cr, .. } => (Feature::Hole { x, y, r: cr }, f.clone()),
+            _ => continue,
+        };
+        // An alternative the builder would refuse (too thin, too close to an edge) is left out;
+        // the feature then keeps its amplitude alone and can only stay or go.
+        let alts: Vec<Feature> = [h, c].into_iter().filter(|g| with(&base, g).valid()).collect();
+        if alts.is_empty() {
+            base.features.push(f.clone());
+            continue;
+        }
+        groups.push((options.len()..options.len() + alts.len()).collect());
+        a0.extend(std::iter::repeat_n(1.0 / alts.len() as f64, alts.len()));
+        options.extend(alts);
+    }
+    if options.is_empty() {
+        return None;
+    }
+    Some((Problem { base, options }, a0, groups))
+}
+
+/// Amplitude finals on a v1 recovery: relax its hole-or-counterbore
+/// choices, fit, emit, then polish the emitted program as v1 does.
+/// Returns the polished program (uncanonicalised, with its pose) and the
+/// amplitude fit; `None` when there is nothing to relax.
+pub fn finals(v: &crate::v1::V1, huber: f64) -> Result<Option<(Program, AmpFit)>, String> {
+    let Some((prob, a0, groups)) = hole_or_counterbore(&v.rec.fit.prog) else { return Ok(None) };
+    let o = Options { stages: long_stages(), huber: Some(huber), groups, ..Options::default() };
+    let s2 = v.sigma.1 * v.sigma.1;
+    let r = fit(&v.setup, &v.target, s2, &prob, &a0, &o)?;
+    let mut f = crate::fit::Fitter::with_sigma2(v.setup.clone(), v.target.clone(), s2).robust(Some(huber));
+    let levels = [crate::fit::Level { sigma: 1.0, lambda: 0.0, iters: 3 }, crate::fit::Level { sigma: 0.0, lambda: 0.0, iters: 8 }];
+    let prog = match f.fit(&r.program, &levels) {
+        Ok(pf) => pf.prog,
+        Err(_) => r.program.clone(),
+    };
+    Ok(Some((prog, r)))
 }

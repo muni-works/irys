@@ -492,6 +492,25 @@ struct Part {
     /// made a feature the fit did not have).
     #[serde(default)]
     dims: Vec<Dim>,
+    /// `--amp`: the same recovery with its hole-or-counterbore choices made
+    /// by feature amplitudes (`amp::finals`).
+    #[serde(default)]
+    amp: Option<AmpPart>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct AmpPart {
+    recovered: String,
+    topology_ok: bool,
+    max_error_mm: Option<f64>,
+    pass_05: bool,
+    pass_1: bool,
+    /// Final amplitudes, in pairs (hole, counterbore) per relaxed feature.
+    a: Vec<f64>,
+    seconds: f64,
+    evals: usize,
+    /// Nothing to relax (no loose hole or counterbore), or the fit failed: the greedy result stands.
+    unchanged: bool,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -638,6 +657,7 @@ fn gate(a: &[String]) {
     if a.iter().any(|x| x == "--v0-search") {
         o.search = irys_recon::search::Options { huber: Some(o.huber), ..irys_recon::search::Options::v0() };
     }
+    let amp_on = a.iter().any(|x| x == "--amp");
     let views: u64 = opt(a, "--views", 1u64);
     let vdir = |k: u64| if views > 1 { dir.join(format!("v{k}")) } else { dir.clone() };
     let mut parts = Vec::new();
@@ -655,6 +675,20 @@ fn gate(a: &[String]) {
                 let errors = canon::errors(&truth, &q).unwrap_or_default();
                 let max_error_mm = topology_ok.then(|| errors.iter().fold(0.0f64, |m, e| m.max(e.1)));
                 let l = v.looks[0];
+                let amp = amp_on.then(|| {
+                    let t1 = std::time::Instant::now();
+                    let same = |unchanged: bool, secs: f64| AmpPart { recovered: q.to_text(), topology_ok, max_error_mm, pass_05: max_error_mm.is_some_and(|e| e <= 0.5), pass_1: max_error_mm.is_some_and(|e| e <= 1.0), a: Vec::new(), seconds: secs, evals: 0, unchanged };
+                    match irys_recon::amp::finals(&v, o.huber) {
+                        Ok(Some((prog, r))) => {
+                            let (qa, _, _) = aligned(t.pose, &canon::canonical(&prog));
+                            let tk = canon::same_topology(&truth, &qa);
+                            let ea = canon::errors(&truth, &qa).unwrap_or_default();
+                            let me = tk.then(|| ea.iter().fold(0.0f64, |m, e| m.max(e.1)));
+                            AmpPart { recovered: qa.to_text(), topology_ok: tk, max_error_mm: me, pass_05: me.is_some_and(|e| e <= 0.5), pass_1: me.is_some_and(|e| e <= 1.0), a: r.a.clone(), seconds: t1.elapsed().as_secs_f64(), evals: r.evals, unchanged: false }
+                        }
+                        _ => same(true, t1.elapsed().as_secs_f64()),
+                    }
+                });
                 v1::overlay(&v, 0).save(out.join(format!("{seed}_overlay.png"))).ok();
                 Part {
                     seed,
@@ -677,6 +711,7 @@ fn gate(a: &[String]) {
                     error: None,
                     ood: t.ood.clone(),
                     dims: if topology_ok { dims(&truth, &v.rec.fit.prog, k, &v.rec.judge.sigma) } else { Vec::new() },
+                    amp,
                 }
             }
             Err(e) => Part {
@@ -700,6 +735,7 @@ fn gate(a: &[String]) {
                 error: Some(e),
                 ood: t.ood.clone(),
                 dims: Vec::new(),
+                amp: None,
             },
         };
         println!(
@@ -713,6 +749,9 @@ fn gate(a: &[String]) {
             part.seconds,
             part.error.clone().unwrap_or_default()
         );
+        if let Some(m) = &part.amp {
+            println!("  amp: topo {} max err {:?} a {:?} {:.0}s{}", m.topology_ok, m.max_error_mm.map(|e| (e * 1000.0).round() / 1000.0), m.a.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>(), m.seconds, if m.unchanged { " (unchanged)" } else { "" });
+        }
         parts.push(part);
         write_report(&out, &parts);
     }
