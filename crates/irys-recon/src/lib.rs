@@ -13,6 +13,7 @@
 
 pub mod amp;
 pub mod canon;
+pub mod check;
 pub mod dsl;
 pub mod export;
 pub mod fit;

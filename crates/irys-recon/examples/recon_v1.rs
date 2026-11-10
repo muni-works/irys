@@ -185,14 +185,22 @@ fn render(a: &[String]) {
     for seed in seeds(a) {
       let truth0 = if ood_mode { ood_program(seed).0 } else { generate::program(seed) };
       let alts = if cover { irys_recon::amp::hole_or_counterbore(&truth0) } else { None };
-      let variants: Vec<Option<usize>> = match &alts {
-          Some((p, _, _)) => std::iter::once(None).chain((0..p.options.len()).map(Some)).collect(),
-          None => vec![None],
+      // (name, program): the photograph's own part, the part without its loose holes and
+      // counterbores, then that base with each alternative alone
+      let variants: Vec<(String, Option<Program>)> = match &alts {
+          Some((p, _, _)) => {
+              let mut v = vec![("truth".to_string(), Some(truth0.clone())), ("base".to_string(), Some(p.base.clone()))];
+              for (i, f) in p.options.iter().enumerate() {
+                  let mut q = p.base.clone();
+                  q.features.push(f.clone());
+                  v.push((format!("opt{i}"), Some(q)));
+              }
+              v
+          }
+          None => vec![(String::new(), None)],
       };
       let mut cover_expo: Option<f64> = None;
-      let mut cover_base: Vec<u8> = Vec::new();
-      let mut cover_meta: Vec<serde_json::Value> = Vec::new();
-      for variant in variants {
+      for (vname, vprog) in variants {
       for k in 0..(if cover { 1 } else { views }) {
         // Every view redraws the same scene (same generator, same order);
         // views after the first only move the camera, around the pair.
@@ -200,15 +208,7 @@ fn render(a: &[String]) {
         std::fs::create_dir_all(&out).unwrap();
         let mut rng = Mix(seed * 7919 + 13);
         let (truth, ood) = if ood_mode { let (p, k) = ood_program(seed); (p, Some(k)) } else { (generate::program(seed), None) };
-        let truth = match (&alts, variant) {
-            (Some((p, _, _)), None) => p.base.clone(),
-            (Some((p, _, _)), Some(i)) => {
-                let mut q = p.base.clone();
-                q.features.push(p.options[i].clone());
-                q
-            }
-            _ => truth,
-        };
+        let truth = vprog.clone().unwrap_or(truth);
         let solid = truth.build().expect("gate parts build");
         let (lp, lt) = geom::mesh(&solid);
         // Where the part stands: beside the tag, clear of it.
@@ -258,12 +258,25 @@ fn render(a: &[String]) {
         let (env_name, env) = &envs[(seed % 2) as usize];
         let el_k = (35.0 + 40.0 * rng.uniform()).to_radians();
         let az_k = (rng.uniform() * 360.0).to_radians();
+        // `--cover`: `--key-el` degrees up, `--key-az` degrees round from the camera's side
+        let (el_k, az_k) = if cover && a.iter().any(|x| x == "--key-el") {
+            let cam_az = (eye[1] - pose[1]).atan2(eye[0] - pose[0]);
+            (opt(a, "--key-el", 30.0f64).to_radians(), cam_az + opt(a, "--key-az", 0.0f64).to_radians())
+        } else {
+            (el_k, az_k)
+        };
         let key_dir = [el_k.cos() * az_k.cos(), el_k.cos() * az_k.sin(), el_k.sin()];
         let key_r = (3.0 + 7.0 * rng.uniform()).to_radians();
         let mean_env: f64 = env.rgb.iter().map(|c| (c[0] + c[1] + c[2]) as f64 / 3.0).sum::<f64>() / env.rgb.len() as f64;
         let key_e = mean_env * std::f64::consts::PI * (1.0 + 1.5 * rng.uniform());
         let key_rad = key_e / (std::f64::consts::PI * key_r.sin().powi(2));
         let colour = pla[(rng.uniform() * pla.len() as f64) as usize % pla.len()];
+        let colour: [f64; 3] = match (cover, opt(a, "--pla", String::new())) {
+            (true, c) if !c.is_empty() => { let v: Vec<f64> = c.split(',').map(|x| x.parse().unwrap()).collect(); [v[0], v[1], v[2]] }
+            _ => colour,
+        };
+        let key_e = key_e * if cover { opt(a, "--key-gain", 1.0f64) } else { 1.0 };
+        let key_rad = key_e / (std::f64::consts::PI * key_r.sin().powi(2));
         let rough = 0.35 + 0.25 * rng.uniform();
         // part frame → tag frame → render world: Rz(turn) · (Rz(yaw) p + t).
         let part_xf: [[f32; 4]; 3] = {
@@ -329,68 +342,35 @@ fn render(a: &[String]) {
             eprintln!("seed {seed}: {nan} non-finite samples zeroed");
         }
         if cover {
+            // one exposure for every frame (the photograph's own part sets it), sRGB, no camera model
             let mut lum: Vec<f64> = lin.chunks_exact(3).map(|c| (c[0] + c[1] + c[2]) / 3.0).collect();
             lum.sort_by(f64::total_cmp);
             let expo = *cover_expo.get_or_insert(0.9 / lum[lum.len() * 99 / 100].max(1e-6));
             let px: Vec<u8> = lin.iter().map(|&x| srgb8(x * expo)).collect();
-            // where a part-frame point lands in the frame
-            let f_pix = f_px;
-            let project = |p: [f64; 3]| -> [f64; 2] {
-                let (sy, cy) = pose[2].to_radians().sin_cos();
-                let world = rz(turn, [cy * p[0] - sy * p[1] + pose[0], sy * p[0] + cy * p[1] + pose[1], p[2]]);
-                let d = sub(world, e_r);
-                let z = dot(d, fwd);
-                [w as f64 / 2.0 + dot(d, right) / z * f_pix, h as f64 / 2.0 - dot(d, up) / z * f_pix]
-            };
-            match variant {
-                None => {
-                    let img = image::RgbImage::from_raw(w as u32, h as u32, px.clone()).unwrap();
-                    let mut buf = Vec::new();
-                    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, 93).encode_image(&img).unwrap();
-                    std::fs::write(out.join(format!("{seed}-base.jpg")), buf).unwrap();
-                    cover_base = px;
-                }
-                Some(i) => {
-                    // the crop where this alternative differs from the base, feathered at its edge
-                    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0usize, 0usize);
-                    for y in 0..h {
-                        for x in 0..w {
-                            let o = (y * w + x) * 3;
-                            if (0..3).any(|c| px[o + c].abs_diff(cover_base[o + c]) > 10) {
-                                (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
-                            }
-                        }
-                    }
-                    let pad = 28usize;
-                    let (x0, y0, x1, y1) = (x0.saturating_sub(pad), y0.saturating_sub(pad), (x1 + pad).min(w - 1), (y1 + pad).min(h - 1));
-                    let (cw, ch) = (x1 - x0 + 1, y1 - y0 + 1);
-                    let crop = image::RgbaImage::from_fn(cw as u32, ch as u32, |x, y| {
-                        let (x, y) = (x as usize, y as usize);
-                        let o = ((y0 + y) * w + x0 + x) * 3;
-                        let edge = x.min(y).min(cw - 1 - x).min(ch - 1 - y) as f64;
-                        let t = (edge / 16.0).clamp(0.0, 1.0);
-                        image::Rgba([px[o], px[o + 1], px[o + 2], (255.0 * t * t * (3.0 - 2.0 * t) + 0.5) as u8])
-                    });
-                    crop.save(out.join(format!("{seed}-opt{i}.png"))).unwrap();
-                    let f = &alts.as_ref().unwrap().0.options[i];
+            image::RgbImage::from_raw(w as u32, h as u32, px).unwrap().save(out.join(format!("{seed}-{vname}.png"))).unwrap();
+            println!("seed {seed} cover {vname}: {:.1}s", t0.elapsed().as_secs_f64());
+            if vname == "truth" {
+                let f_pix = f_px;
+                let project = |p: [f64; 3]| -> [f64; 2] {
+                    let (sy, cy) = pose[2].to_radians().sin_cos();
+                    let world = rz(turn, [cy * p[0] - sy * p[1] + pose[0], sy * p[0] + cy * p[1] + pose[1], p[2]]);
+                    let d = sub(world, e_r);
+                    let z = dot(d, fwd);
+                    [w as f64 / 2.0 + dot(d, right) / z * f_pix, h as f64 / 2.0 - dot(d, up) / z * f_pix]
+                };
+                let (p, _, groups) = alts.as_ref().unwrap();
+                let options: Vec<serde_json::Value> = p.options.iter().enumerate().map(|(i, f)| {
                     let fp = f.params();
-                    let (kind, r) = match f {
-                        irys_recon::dsl::Feature::Hole { r, .. } => ("hole", *r),
-                        irys_recon::dsl::Feature::Counterbore { cr, .. } => ("counterbore", *cr),
-                        _ => ("other", 0.0),
-                    };
-                    let c = project([fp[0], fp[1], truth.h]);
+                    let r = match f { irys_recon::dsl::Feature::Counterbore { cr, .. } => *cr, _ => fp[2] };
                     let rim: Vec<[f64; 2]> = (0..48).map(|j| { let t = j as f64 / 48.0 * std::f64::consts::TAU; project([fp[0] + r * t.cos(), fp[1] + r * t.sin(), truth.h]) }).collect();
-                    cover_meta.push(serde_json::json!({ "option": i, "kind": kind, "params": fp, "radius_mm": r, "crop": [x0, y0, cw, ch], "centre": c, "rim": rim }));
-                }
+                    serde_json::json!({ "option": i, "kind": f.kind(), "params": fp, "radius_mm": r, "centre": project([fp[0], fp[1], truth.h]), "rim": rim })
+                }).collect();
+                let outline: Vec<[f64; 2]> = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].iter().map(|c| project([c[0] * truth.w, c[1] * truth.d, truth.h])).collect();
+                std::fs::write(out.join(format!("{seed}-cover.json")), serde_json::to_string_pretty(&serde_json::json!({
+                    "seed": seed, "size": [w, h], "truth": truth0.to_text(), "base": p.base.to_text(), "groups": groups, "options": options,
+                    "plate_top": outline, "pla": colour, "env": env_name, "spp": spp,
+                })).unwrap()).unwrap();
             }
-            println!("seed {seed} cover variant {variant:?}: {:.1}s", t0.elapsed().as_secs_f64());
-            let (p, _, groups) = alts.as_ref().unwrap();
-            let outline: Vec<[f64; 2]> = [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]].iter().map(|c| project([c[0] * truth.w, c[1] * truth.d, truth.h])).collect();
-            std::fs::write(out.join(format!("{seed}-cover.json")), serde_json::to_string_pretty(&serde_json::json!({
-                "seed": seed, "size": [w, h], "truth": truth0.to_text(), "base": p.base.to_text(), "groups": groups, "options": cover_meta, "plate_top": outline,
-                "pla": colour, "env": env_name,
-            })).unwrap()).unwrap();
             continue;
         }
         lin = irys_recon::fit::blur(&lin, size, 3, 0.7);
@@ -624,6 +604,9 @@ struct Part {
     /// by feature amplitudes (`amp::finals`).
     #[serde(default)]
     amp: Option<AmpPart>,
+    /// The post-hoc check on the greedy result (`irys_recon::check`).
+    #[serde(default)]
+    check: Option<irys_recon::check::Check>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -840,6 +823,7 @@ fn gate(a: &[String]) {
                     ood: t.ood.clone(),
                     dims: if topology_ok { dims(&truth, &v.rec.fit.prog, k, &v.rec.judge.sigma) } else { Vec::new() },
                     amp,
+                    check: Some(irys_recon::check::check(&v)),
                 }
             }
             Err(e) => Part {
@@ -864,6 +848,7 @@ fn gate(a: &[String]) {
                 ood: t.ood.clone(),
                 dims: Vec::new(),
                 amp: None,
+                check: None,
             },
         };
         println!(
@@ -877,6 +862,9 @@ fn gate(a: &[String]) {
             part.seconds,
             part.error.clone().unwrap_or_default()
         );
+        if let Some(c) = &part.check {
+            println!("  check: excess {:.2} outline {:.2}px blob {:.2}mm margin {:?} flag {} {:?}", c.excess, c.outline_px, c.blob_mm, c.margin_nats.map(|m| m.round()), c.flag, c.reasons);
+        }
         if let Some(m) = &part.amp {
             println!("  amp: topo {} max err {:?} a {:?} {:.0}s{}", m.topology_ok, m.max_error_mm.map(|e| (e * 1000.0).round() / 1000.0), m.a.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>(), m.seconds, if m.unchanged { " (unchanged)" } else { "" });
         }
