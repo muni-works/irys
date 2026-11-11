@@ -25,21 +25,15 @@
 //!   missed, a clean residual, every σ ≤ 0.11 mm), so no residual test can catch it. On the 20
 //!   development parts one photograph put 6 within 1 mm and three photographs 15.
 //!
-//! [`check`] measures all of these and [`Check::flag`] sets a flag when any passes its threshold.
-//! The thresholds are fitted on half of a synthetic gate and reported on the other half
-//! (`docs/recon-check.md`); they are constants here, not options.
+//! [`check`] measures all of these, but only the photograph count sets [`Check::flag`]. On 100
+//! fresh synthetic parts (seeds 4000-4099), thresholds on the other four fitted on the even seeds
+//! caught 4 of 37 wrong answers on the odd seeds (0 of 13 false alarms); looser ones caught 14 at
+//! 3 of 13 false alarms. Most wrong answers explain the photographs, so the four are reported as
+//! diagnostics, not used as a trust signal.
 
 use crate::fit::Fitter;
 use crate::v1::V1;
 
-/// Residual excess (part over table) above which the answer is flagged.
-pub const MAX_EXCESS: f64 = 2.0;
-/// Mean outline disagreement, pixels of the fit's film, above which the answer is flagged.
-pub const MAX_OUTLINE_PX: f64 = 0.9;
-/// Equivalent radius of an unexplained top-face blob, mm, above which the answer is flagged.
-pub const MAX_BLOB_MM: f64 = 1.5;
-/// Finalist margin, nats, below which the answer is flagged.
-pub const MIN_MARGIN_NATS: f64 = 20.0;
 /// Fewer photographs than this flag the answer.
 pub const MIN_VIEWS: usize = 3;
 
@@ -68,18 +62,6 @@ impl Check {
         let mut r = Vec::new();
         if self.views < MIN_VIEWS {
             r.push(format!("{} photograph{}: a hole near an edge or a barely seen side can be missed; take {MIN_VIEWS}", self.views, if self.views == 1 { "" } else { "s" }));
-        }
-        if self.excess > MAX_EXCESS {
-            r.push(format!("residual on the part is {:.1}x the table's", self.excess));
-        }
-        if self.outline_px > MAX_OUTLINE_PX {
-            r.push(format!("outline off by {:.1} px on average", self.outline_px));
-        }
-        if self.blob_mm > MAX_BLOB_MM {
-            r.push(format!("an unexplained {:.1} mm blob on the top face", self.blob_mm));
-        }
-        if self.margin_nats.is_some_and(|m| m < MIN_MARGIN_NATS) {
-            r.push(format!("the runner-up program is only {:.0} nats behind", self.margin_nats.unwrap()));
         }
         self.flag = !r.is_empty();
         self.reasons = r;
