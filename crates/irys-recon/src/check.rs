@@ -31,7 +31,7 @@
 //! 3 of 13 false alarms. Most wrong answers explain the photographs, so the four are reported as
 //! diagnostics, not used as a trust signal.
 
-use crate::fit::Fitter;
+use crate::fit::{Fitter, Target};
 use crate::v1::V1;
 
 /// Fewer photographs than this flag the answer.
@@ -229,4 +229,100 @@ pub fn holdout(part: &V1, full: &V1, view: usize) -> Holdout {
     let (excess, outline_px) = view_scores(full, &part.rec.fit.prog, view).unwrap_or((f64::INFINITY, f64::INFINITY));
     let (excess_full, outline_full_px) = view_scores(full, &full.rec.fit.prog, view).unwrap_or((f64::NAN, f64::NAN));
     Holdout { view, excess, excess_full, outline_px, outline_full_px }
+}
+
+/// One photograph framed for `like`'s rig (its sampling settings), with a default look.
+fn framed_view(photo: &crate::v1::Photo, like: &V1, o: &crate::v1::V1Options) -> Option<(crate::photo::Rig, Target)> {
+    let c = crate::v1::calibrate(photo, o.tag_mm, o.sensor_w_mm).ok()?;
+    let crop = crate::v1::locate(photo, &c, &o.region).ok()?;
+    let f = crate::v1::frame(photo, &c, crop, o.film, &o.region).ok()?;
+    let mut rig = (**like.setup.photo.as_ref()?).clone();
+    rig.views = vec![crate::photo::View { cam: f.cam, look: rig.views[0].look }];
+    let t = Target::from_masks(vec![f.grey], vec![f.mask], vec![f.weight], o.film);
+    Some((rig, t))
+}
+
+fn gamma(t: &mut Target, g: f64) {
+    for img in t.img.iter_mut() {
+        for x in img.iter_mut() {
+            *x = x.max(0.0).powf(1.0 / g);
+        }
+    }
+}
+
+/// `prog` scored in `photo`, a photograph it was not fitted to: the photograph's camera from its
+/// tag, the look fitted to `prog`'s own geometry with the geometry held fixed (so nothing of
+/// another recovery's appearance leaks in), then the residual excess and outline offset.
+pub fn holdout_photo(prog: &crate::dsl::Program, like: &V1, photo: &crate::v1::Photo, o: &crate::v1::V1Options) -> Option<(f64, f64)> {
+    let (mut rig, lin) = framed_view(photo, like, o)?;
+    let w: Vec<f64> = (0..lin.img[0].len()).map(|p| lin.w(0, p)).collect();
+    let sig = crate::photo::fit_look(prog, &mut rig, 0, &lin.img[0], &w, crate::photo::LookSearch { key_grid: true, nonlinear: true });
+    let mut t = lin.clone();
+    gamma(&mut t, rig.views[0].look.gamma);
+    let setup = crate::model::Setup::photo(rig, 40_000);
+    let e = Fitter::with_sigma2(setup, t.clone(), 1.0).eval(prog, false).ok()?;
+    Some(scores(&e, &t, 0, sig.max(1e-9)))
+}
+
+/// Residual excess and outline offset of an evaluation in view `vi`.
+fn scores(e: &crate::model::Eval, t: &Target, vi: usize, sn: f64) -> (f64, f64) {
+    let size = t.size;
+    let rho = |d: f64| crate::look::huber_rho(d, 1.5);
+    let mask: Vec<bool> = t.mask[vi].iter().map(|&m| m > 0.5).collect();
+    let near = dilate(&mask, size, 3);
+    let far = dilate(&mask, size, 12);
+    let (mut on, mut non, mut off, mut noff, mut dis, mut per) = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
+    let w = size.0;
+    let m = &t.mask[vi];
+    for p in 0..e.img[vi].len() {
+        let wt = t.w(vi, p);
+        if wt <= 0.0 {
+            continue;
+        }
+        let r = (e.img[vi][p] - t.img[vi][p]) / sn;
+        if near[p] {
+            on += wt * rho(r);
+            non += wt;
+        } else if !far[p] {
+            off += wt * rho(r);
+            noff += wt;
+        }
+        dis += (e.cov[vi][p] - m[p]).abs();
+        let (x, y) = (p % w, p / w);
+        if x + 1 < w && y + 1 < size.1 && ((m[p] > 0.5) != (m[p + 1] > 0.5) || (m[p] > 0.5) != (m[p + w] > 0.5)) {
+            per += 1.0;
+        }
+    }
+    let excess = if non > 0.0 && noff > 0.0 && off > 0.0 { (on / non) / (off / noff) } else { 1.0 };
+    (excess, if per > 0.0 { dis / per } else { 0.0 })
+}
+
+/// The search's finalist programs, winner first (from its trace).
+pub fn finalists(v: &V1) -> Vec<crate::dsl::Program> {
+    let mut f: Vec<(f64, crate::dsl::Program)> = v.rec.trace.iter().filter(|s| s.why == "finalist").filter_map(|s| Some((s.score?.total, crate::dsl::Program::from_text(&s.program).ok()?))).collect();
+    f.sort_by(|a, b| a.0.total_cmp(&b.0));
+    f.into_iter().map(|x| x.1).collect()
+}
+
+/// How much `v`'s finalist programs would disagree in a photograph taken from `photo`'s camera:
+/// each runner-up rendered against the winner under the first view's fitted look (not the candidate
+/// photograph's pixels, which the choice must not see), in nats, `½ Σ (I_w − I_f)² / σ²`, summed
+/// over the runners-up. The candidate photograph supplies only its tag's camera and the crop.
+pub fn disagreement(v: &V1, photo: &crate::v1::Photo, o: &crate::v1::V1Options) -> f64 {
+    let fin = finalists(v);
+    if fin.len() < 2 {
+        return 0.0;
+    }
+    let Some((rig, t)) = framed_view(photo, v, o) else { return 0.0 };
+    let setup = crate::model::Setup::photo(rig, 40_000);
+    let mut f = Fitter::with_sigma2(setup, t.clone(), 1.0);
+    let Ok(ew) = f.eval(&fin[0], false) else { return 0.0 };
+    let sn = v.sigma.1.max(1e-9);
+    let mut d = 0.0;
+    for p in &fin[1..] {
+        if let Ok(e) = f.eval(p, false) {
+            d += 0.5 * ew.img[0].iter().zip(&e.img[0]).enumerate().filter(|(q, _)| t.w(0, *q) > 0.0).map(|(_, (a, b))| ((a - b) / sn).powi(2)).sum::<f64>();
+        }
+    }
+    d
 }

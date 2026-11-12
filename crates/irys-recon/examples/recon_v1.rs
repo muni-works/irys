@@ -89,6 +89,7 @@ fn main() {
     match cmd.as_str() {
         "render" => render(&a),
         "gate" => gate(&a),
+        "nbv" => nbv(&a),
         c => panic!("unknown command {c}: render | gate"),
     }
 }
@@ -933,4 +934,110 @@ fn write_report(out: &Path, parts: &[Part]) {
         );
     }
     std::fs::write(out.join("report.md"), md).unwrap();
+}
+
+/// `nbv`: is the photograph the search would ask for better than a random one?
+/// Per part, from a bank of views (`--bank`, v0..vN-1): recover from the two base views; score each
+/// candidate view by how much the finalist programs would disagree there (camera only, no pixels);
+/// recover again with the chosen view and with a fixed random one added; score the two-view answer
+/// in each of the two views it never saw, with its look fitted to its own geometry; and record
+/// whether adding a view changed the answer's features.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Default)]
+struct Graded {
+    recovered: String,
+    topology_ok: bool,
+    max_error_mm: Option<f64>,
+    pass_1: bool,
+    seconds: f64,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct NbvPart {
+    seed: u64,
+    truth: String,
+    two: Option<Graded>,
+    disagreement: Vec<(usize, f64)>,
+    chosen: usize,
+    random: usize,
+    with_chosen: Option<Graded>,
+    with_random: Option<Graded>,
+    hold_chosen: Option<(f64, f64)>,
+    hold_random: Option<(f64, f64)>,
+    agree_chosen: Option<bool>,
+    agree_random: Option<bool>,
+    finalists: usize,
+    error: Option<String>,
+}
+
+fn nbv(a: &[String]) {
+    let bank = PathBuf::from(opt(a, "--bank", "assets/bank8".to_string()));
+    let out = PathBuf::from(opt(a, "--out", "out/nbv".to_string()));
+    std::fs::create_dir_all(&out).unwrap();
+    let n: usize = opt(a, "--bank-views", 8usize);
+    let base: Vec<usize> = opt(a, "--base", "0,3".to_string()).split(',').map(|x| x.parse().unwrap()).collect();
+    let random: usize = opt(a, "--random", 5usize);
+    let cands: Vec<usize> = (0..n).filter(|k| !base.contains(k)).collect();
+    let o = v1::V1Options::default();
+    let mut parts = Vec::new();
+    for seed in seeds(a) {
+        let t: Truth = serde_json::from_str(&std::fs::read_to_string(bank.join("v0").join(format!("{seed}.json"))).unwrap()).unwrap();
+        let truth = Program::from_text(&t.program).unwrap();
+        let photos: Vec<_> = (0..n).map(|k| v1::load(&bank.join(format!("v{k}")).join(format!("{seed}.jpg")))).collect();
+        let mut part = NbvPart { seed, truth: t.program.clone(), random, ..Default::default() };
+        let grade = |v: &v1::V1, secs: f64| {
+            let (q, _, _) = aligned(t.pose, &v.rec.program);
+            let topo = canon::same_topology(&truth, &q);
+            let e = canon::errors(&truth, &q).unwrap_or_default();
+            let me = topo.then(|| e.iter().fold(0.0f64, |m, x| m.max(x.1)));
+            Graded { recovered: q.to_text(), topology_ok: topo, max_error_mm: me, pass_1: me.is_some_and(|x| x <= 1.0), seconds: secs }
+        };
+        let pick = |ks: &[usize]| -> Result<Vec<v1::Photo>, String> { ks.iter().map(|&k| v1::load(&bank.join(format!("v{k}")).join(format!("{seed}.jpg")))).collect() };
+        let t0 = std::time::Instant::now();
+        let two = match pick(&base).and_then(|p| v1::recover_photos(&p, &o)) {
+            Ok(v) => v,
+            Err(e) => {
+                part.error = Some(e);
+                println!("seed {seed}: error {:?}", part.error);
+                parts.push(part);
+                continue;
+            }
+        };
+        part.two = Some(grade(&two, t0.elapsed().as_secs_f64()));
+        part.finalists = irys_recon::check::finalists(&two).len();
+        for &k in &cands {
+            if let Ok(p) = &photos[k] {
+                part.disagreement.push((k, irys_recon::check::disagreement(&two, p, &o)));
+            }
+        }
+        part.chosen = part.disagreement.iter().max_by(|x, y| x.1.total_cmp(&y.1)).map_or(random, |x| x.0);
+        let three = |k: usize| {
+            let t1 = std::time::Instant::now();
+            let mut ks = base.clone();
+            ks.push(k);
+            pick(&ks).and_then(|p| v1::recover_photos(&p, &o)).ok().map(|v| (grade(&v, t1.elapsed().as_secs_f64()), v))
+        };
+        let wc = three(part.chosen);
+        let wr = if part.chosen == random { wc.as_ref().map(|(g, _)| g.clone()) } else { three(random).map(|x| x.0) };
+        let same = |g: &Graded| canon::same_topology(&Program::from_text(&g.recovered).unwrap(), &Program::from_text(&part.two.as_ref().unwrap().recovered).unwrap());
+        part.agree_chosen = wc.as_ref().map(|(g, _)| same(g));
+        part.agree_random = wr.as_ref().map(same);
+        part.with_chosen = wc.map(|x| x.0);
+        part.with_random = wr;
+        if let Ok(p) = &photos[part.chosen] {
+            part.hold_chosen = irys_recon::check::holdout_photo(&two.rec.fit.prog, &two, p, &o);
+        }
+        if let Ok(p) = &photos[random] {
+            part.hold_random = irys_recon::check::holdout_photo(&two.rec.fit.prog, &two, p, &o);
+        }
+        let g = |x: &Option<Graded>| x.as_ref().map_or("none".to_string(), |g| format!("{}{}", if g.pass_1 { "PASS" } else { "fail" }, if g.topology_ok { "" } else { "/topo" }));
+        println!(
+            "seed {seed}: two {} chosen v{} {} random v{} {} | hold chosen {:?} random {:?} | agree c {:?} r {:?} | fin {} | {:.0}s",
+            g(&part.two), part.chosen, g(&part.with_chosen), random, g(&part.with_random),
+            part.hold_chosen.map(|h| ((h.0 * 100.0).round() / 100.0, (h.1 * 100.0).round() / 100.0)),
+            part.hold_random.map(|h| ((h.0 * 100.0).round() / 100.0, (h.1 * 100.0).round() / 100.0)),
+            part.agree_chosen, part.agree_random, part.finalists, t0.elapsed().as_secs_f64()
+        );
+        parts.push(part);
+        std::fs::write(out.join("nbv.json"), serde_json::to_string_pretty(&parts).unwrap()).unwrap();
+    }
 }

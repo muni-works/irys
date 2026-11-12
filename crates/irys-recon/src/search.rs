@@ -965,6 +965,10 @@ pub fn recover(
             best = Some((f, s));
         }
     }
+    // Each finalist's program, for callers that compare them (`check::choose_view`).
+    for (p, sc) in &finals {
+        trace.push(Step { round: usize::MAX, why: "finalist".into(), program: p.clone(), score: Some(*sc), accepted: false });
+    }
     trace.push(Step { round: usize::MAX, why: format!("finalists at full resolution: {:?}", finals.iter().map(|(p, s)| (p.lines().count(), s.total.round())).collect::<Vec<_>>()), program: String::new(), score: None, accepted: false });
     let (fit, score) = best.unwrap_or_else(|| {
         let mut full = Fitter::with_sigma2(setup_full.clone(), target_full.clone(), if photo { sigma2_full } else { sigma2 }).robust(opts.huber);
