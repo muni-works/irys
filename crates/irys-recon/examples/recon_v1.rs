@@ -976,10 +976,15 @@ fn nbv(a: &[String]) {
     let n: usize = opt(a, "--bank-views", 8usize);
     let base: Vec<usize> = opt(a, "--base", "0,3".to_string()).split(',').map(|x| x.parse().unwrap()).collect();
     let random: usize = opt(a, "--random", 5usize);
+    let control = a.iter().any(|x| x == "--control");
     let cands: Vec<usize> = (0..n).filter(|k| !base.contains(k)).collect();
     let o = v1::V1Options::default();
     let mut parts = Vec::new();
+    let only: Option<Vec<u64>> = (!opt(a, "--only", String::new()).is_empty()).then(|| opt(a, "--only", String::new()).split(',').map(|x| x.parse().unwrap()).collect());
     for seed in seeds(a) {
+        if only.as_ref().is_some_and(|o| !o.contains(&seed)) {
+            continue;
+        }
         let t: Truth = serde_json::from_str(&std::fs::read_to_string(bank.join("v0").join(format!("{seed}.json"))).unwrap()).unwrap();
         let truth = Program::from_text(&t.program).unwrap();
         let photos: Vec<_> = (0..n).map(|k| v1::load(&bank.join(format!("v{k}")).join(format!("{seed}.jpg")))).collect();
@@ -1003,6 +1008,17 @@ fn nbv(a: &[String]) {
             }
         };
         part.two = Some(grade(&two, t0.elapsed().as_secs_f64()));
+        if control {
+            // The same two photographs again: how often do the features change with no new view?
+            let again = pick(&base).and_then(|p| v1::recover_photos(&p, &o)).ok().map(|v| grade(&v, 0.0));
+            let same = again.as_ref().map(|g| canon::same_topology(&Program::from_text(&g.recovered).unwrap(), &Program::from_text(&part.two.as_ref().unwrap().recovered).unwrap()));
+            println!("seed {seed}: control two {} again {} agree {:?} | {:.0}s", part.two.as_ref().map_or("none", |g| if g.pass_1 { "PASS" } else { "fail" }), again.as_ref().map_or("none", |g| if g.pass_1 { "PASS" } else { "fail" }), same, t0.elapsed().as_secs_f64());
+            part.with_random = again;
+            part.agree_random = same;
+            parts.push(part);
+            std::fs::write(out.join("nbv.json"), serde_json::to_string_pretty(&parts).unwrap()).unwrap();
+            continue;
+        }
         part.finalists = irys_recon::check::finalists(&two).len();
         for &k in &cands {
             if let Ok(p) = &photos[k] {
