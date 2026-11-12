@@ -572,6 +572,17 @@ fn norm(a: [f64; 3]) -> [f64; 3] {
     [a[0] / n, a[1] / n, a[2] / n]
 }
 
+/// `gate --holdout`: the recovery from the first two photographs, scored on the third.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct HoldPart {
+    recovered: String,
+    topology_ok: bool,
+    max_error_mm: Option<f64>,
+    pass_1: bool,
+    seconds: f64,
+    score: irys_recon::check::Holdout,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Part {
     seed: u64,
@@ -607,6 +618,8 @@ struct Part {
     /// The post-hoc check on the greedy result (`irys_recon::check`).
     #[serde(default)]
     check: Option<irys_recon::check::Check>,
+    #[serde(default)]
+    holdout: Option<HoldPart>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Clone)]
@@ -769,6 +782,7 @@ fn gate(a: &[String]) {
         o.search = irys_recon::search::Options { huber: Some(o.huber), ..irys_recon::search::Options::v0() };
     }
     let amp_on = a.iter().any(|x| x == "--amp");
+    let hold_on = a.iter().any(|x| x == "--holdout");
     let views: u64 = opt(a, "--views", 1u64);
     let vdir = |k: u64| if views > 1 { dir.join(format!("v{k}")) } else { dir.clone() };
     let mut parts = Vec::new();
@@ -800,6 +814,19 @@ fn gate(a: &[String]) {
                         _ => same(true, t1.elapsed().as_secs_f64()),
                     }
                 });
+                let holdout = (hold_on && photos.len() >= 3).then(|| {
+                    let t1 = std::time::Instant::now();
+                    match v1::recover_photos(&photos[..photos.len() - 1], &o) {
+                        Ok(h) => {
+                            let (qh, _, _) = aligned(t.pose, &h.rec.program);
+                            let th = canon::same_topology(&truth, &qh);
+                            let eh = canon::errors(&truth, &qh).unwrap_or_default();
+                            let mh = th.then(|| eh.iter().fold(0.0f64, |m, e| m.max(e.1)));
+                            Some(HoldPart { recovered: qh.to_text(), topology_ok: th, max_error_mm: mh, pass_1: mh.is_some_and(|e| e <= 1.0), seconds: t1.elapsed().as_secs_f64(), score: irys_recon::check::holdout(&h, &v, photos.len() - 1) })
+                        }
+                        Err(_) => None,
+                    }
+                }).flatten();
                 v1::overlay(&v, 0).save(out.join(format!("{seed}_overlay.png"))).ok();
                 Part {
                     seed,
@@ -824,6 +851,7 @@ fn gate(a: &[String]) {
                     dims: if topology_ok { dims(&truth, &v.rec.fit.prog, k, &v.rec.judge.sigma) } else { Vec::new() },
                     amp,
                     check: Some(irys_recon::check::check(&v)),
+                    holdout,
                 }
             }
             Err(e) => Part {
@@ -849,6 +877,7 @@ fn gate(a: &[String]) {
                 dims: Vec::new(),
                 amp: None,
                 check: None,
+                holdout: None,
             },
         };
         println!(
@@ -864,6 +893,9 @@ fn gate(a: &[String]) {
         );
         if let Some(c) = &part.check {
             println!("  check: excess {:.2} outline {:.2}px blob {:.2}mm margin {:?} flag {} {:?}", c.excess, c.outline_px, c.blob_mm, c.margin_nats.map(|m| m.round()), c.flag, c.reasons);
+        }
+        if let Some(h) = &part.holdout {
+            println!("  holdout: topo {} max err {:?} pass1 {} excess {:.2} (full {:.2}) outline {:.2}px (full {:.2}) {:.0}s", h.topology_ok, h.max_error_mm.map(|e| (e * 1000.0).round() / 1000.0), h.pass_1, h.score.excess, h.score.excess_full, h.score.outline_px, h.score.outline_full_px, h.seconds);
         }
         if let Some(m) = &part.amp {
             println!("  amp: topo {} max err {:?} a {:?} {:.0}s{}", m.topology_ok, m.max_error_mm.map(|e| (e * 1000.0).round() / 1000.0), m.a.iter().map(|x| (x * 100.0).round() / 100.0).collect::<Vec<_>>(), m.seconds, if m.unchanged { " (unchanged)" } else { "" });

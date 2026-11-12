@@ -168,3 +168,65 @@ pub fn check(v: &V1) -> Check {
     let margin_nats = (tot.len() >= 2).then(|| tot[1] - tot[0]);
     Check { excess, outline_px, blob_mm, margin_nats, views: e.img.len(), reasons: Vec::new(), flag: false }.decide()
 }
+
+/// What a recovery's program predicts for a photograph it was not fitted to.
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Holdout {
+    /// The held-out view's index in `full`.
+    pub view: usize,
+    /// Residual excess (part over table) of the held-out program in the held-out view.
+    pub excess: f64,
+    /// The same for the full recovery's own program in that view (the floor the appearance model sets).
+    pub excess_full: f64,
+    /// Mean outline disagreement of the held-out program in the held-out view, film pixels.
+    pub outline_px: f64,
+    /// The same for the full recovery's own program.
+    pub outline_full_px: f64,
+}
+
+/// Residual excess and outline offset of `prog` in view `vi` of `full`'s setup, target and noise.
+fn view_scores(full: &V1, prog: &crate::dsl::Program, vi: usize) -> Option<(f64, f64)> {
+    let t = &full.target;
+    let size = t.size;
+    let e = Fitter::with_sigma2(full.setup.clone(), t.clone(), 1.0).eval(prog, false).ok()?;
+    let sn = full.sigma.1.max(1e-9);
+    let rho = |d: f64| crate::look::huber_rho(d, 1.5);
+    let mask: Vec<bool> = t.mask[vi].iter().map(|&m| m > 0.5).collect();
+    let near = dilate(&mask, size, 3);
+    let far = dilate(&mask, size, 12);
+    let (mut on, mut non, mut off, mut noff) = (0.0, 0.0, 0.0, 0.0);
+    let (mut disagree, mut perim) = (0.0, 0.0);
+    let w = size.0;
+    for p in 0..e.img[vi].len() {
+        let wt = t.w(vi, p);
+        if wt <= 0.0 {
+            continue;
+        }
+        let r = (e.img[vi][p] - t.img[vi][p]) / sn;
+        if near[p] {
+            on += wt * rho(r);
+            non += wt;
+        } else if !far[p] {
+            off += wt * rho(r);
+            noff += wt;
+        }
+        let m = &t.mask[vi];
+        disagree += (e.cov[vi][p] - m[p]).abs();
+        let (x, y) = (p % w, p / w);
+        if x + 1 < w && y + 1 < size.1 && ((m[p] > 0.5) != (m[p + 1] > 0.5) || (m[p] > 0.5) != (m[p + w] > 0.5)) {
+            perim += 1.0;
+        }
+    }
+    let excess = if non > 0.0 && noff > 0.0 && off > 0.0 { (on / non) / (off / noff) } else { 1.0 };
+    Some((excess, if perim > 0.0 { disagree / perim } else { 0.0 }))
+}
+
+/// Score `part`, a recovery fitted to a subset of the photographs, on view `view` of `full`, a
+/// recovery of the same part from every photograph, which supplies that view's camera, appearance,
+/// target and noise. A wrong program that explains the photographs it was fitted to has no reason
+/// to explain another one; the full recovery's own program in the same view gives the floor.
+pub fn holdout(part: &V1, full: &V1, view: usize) -> Holdout {
+    let (excess, outline_px) = view_scores(full, &part.rec.fit.prog, view).unwrap_or((f64::INFINITY, f64::INFINITY));
+    let (excess_full, outline_full_px) = view_scores(full, &full.rec.fit.prog, view).unwrap_or((f64::NAN, f64::NAN));
+    Holdout { view, excess, excess_full, outline_px, outline_full_px }
+}
