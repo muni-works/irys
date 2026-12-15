@@ -3910,6 +3910,52 @@ lights. Raw 1 spp frames are mostly speckle (`train_bench --rgb-video`), so
 a denoiser or raster primary pass is the next lever before RL can use RGB.
 Tests on the 3090: `look_scene` 7/7, `m1` 6/6, `train` 2/2.
 
+### Fast RGB: the eye's tricks (`look::fast`, 2026-12-15)
+
+`FastRgb::render` turns the batch path tracer's 1–2 spp into a usable image,
+all on the device, forward only (`GpuPrb` is untouched):
+
+- **Fovea:** pixels outside 0.6 half-heights of the centre take 1 sample,
+  the fovea 2 (`prof.y`/`guide.y` in `trace`, batched only).
+- **Split channels:** shading is path traced at half resolution; the sensor
+  kernel's full-resolution depth, normal and material steer the filters
+  and a joint-bilateral upsample. Colour is divided out (base colour per
+  material) and multiplied back. Directly seen emitters are left out of the
+  trace (`prof.z`) and put back exactly per pixel, so they never bleed.
+- **Temporal:** per-camera history at trace resolution, reprojected by
+  depth through the previous camera (pinhole axes are not orthonormal: a
+  3 × 3 solve), kept when depth agrees within 2 % and normals within 25°;
+  exponential average, at least 10 % new.
+- **À-trous:** 3 passes (steps 1, 2, 4), stopped by depth, normal and
+  luminance; the luminance stop uses the pixel's temporal variance once it
+  has 4 frames of history, the 3 × 3 spread before that (SVGF).
+- **Adaptation:** per camera, log-average luminance over a floor at 1 % of
+  the mean, smoothed over frames, scaled to 0.18 (gain within 1/64–64).
+
+Tests (`tests/fast.rs`, Metal and the 3090): all tricks off equals
+`render_cameras` (1.2e-7); temporal alone converges 10× in 16 frames; the
+full path beats raw 1 spp 2.3× on frame 1 and 3.8× by frame 12 on a static
+scene, keeping the mean; a 10× light adapts to the same median.
+On a clean, static scene half-res shading and à-trous leave a small blur
+bias (`ablation_by_frame`) that temporal alone would converge past.
+
+3090 (`train_bench --fast 1 --spp 2`, 160 × 120, 20 steps, shared GPU):
+
+| envs | raw 1 spp env-frames/s | fast env-frames/s | relMSE (same bounces) raw → fast |
+|---|---|---|---|
+| 64 | 1285 | 1133–1358 | 1.40 → 0.033 |
+| 512 | 851 | 960 | 1.49 → 0.032 |
+| 4096 | 832 | not measured | — |
+
+At 4096 envs the fast buffers (≈1.3 GB of history) did not fit beside
+the other jobs on mew (22.5 of 24 GB in use): allocation failed, so that
+row is invalid and is left out. The remaining error is the 2-bounce
+truncation (relMSE 0.069 vs 7 bounces), no longer noise.
+Clip: `train_bench --fast 1 --rgb-video` (16 envs, fast vs 256 spp).
+Still visible: dark dots where a pixel's history keeps rejecting (box faces,
+the 1-spp periphery). T2 (10k env-frames/s RGB) is still not met: shading
+throughput, not noise, is now the limit.
+
 ### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
 
 `vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront

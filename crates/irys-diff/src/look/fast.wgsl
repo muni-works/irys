@@ -103,9 +103,10 @@ fn unpack_h(v: vec2<u32>) -> vec4<f32> {
 }
 
 @compute @workgroup_size(64)
-fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let tp = F.size.z * F.size.w;
-    let i = gid.x;
+    // a 2-D grid past 65535 workgroups (fast.rs `groups`)
+    let i = gid.x + gid.y * nwg.x * 64u;
     let c = i / tp;
     if (c >= F.info.x) { return; }
     let p = i % tp;
@@ -167,9 +168,10 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
 fn kern(i: i32) -> f32 { return select(select(0.0625, 0.25, i == 1), 0.375, i == 0); }
 
 @compute @workgroup_size(64)
-fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn atrous(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let tp = F.size.z * F.size.w;
-    let i = gid.x;
+    // a 2-D grid past 65535 workgroups (fast.rs `groups`)
+    let i = gid.x + gid.y * nwg.x * 64u;
     let c = i / tp;
     if (c >= F.info.x) { return; }
     let p = i % tp;
@@ -239,10 +241,11 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 @compute @workgroup_size(64)
-fn upsample(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn upsample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
     let fp = F.size.x * F.size.y;
     let tp = F.size.z * F.size.w;
-    let i = gid.x;
+    // a 2-D grid past 65535 workgroups (fast.rs `groups`)
+    let i = gid.x + gid.y * nwg.x * 64u;
     let c = i / fp;
     if (c >= F.info.x) { return; }
     let p = i % fp;

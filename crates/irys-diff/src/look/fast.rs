@@ -261,7 +261,9 @@ impl FastRgb {
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
                 cp.set_pipeline(&self.pipes[pipe]);
                 cp.set_bind_group(0, &group, &[(slot * SLOT) as u32]);
-                cp.dispatch_workgroups(groups, 1, 1);
+                // past the 65535 limit: a 2-D grid (the kernels flatten it)
+                let gx = groups.min(65535);
+                cp.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
                 slot += 1;
             };
             let tg = (m * tp).div_ceil(64) as u32;

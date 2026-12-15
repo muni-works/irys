@@ -12,13 +12,14 @@
 //! cargo run --release -p irys-diff --features gpu,assets --example train_bench -- \
 //!     [--envs 64,512,4096] [--size 160x120] [--spp 1] [--bounces 2] [--steps 5] \
 //!     [--chunk 256] [--quality 1] [--ref-spp 1024] [--batched 1] [--rgb 0]
-//!     [--rgb-video DIR --tiles 4 --frames 120]
+//!     [--rgb-video DIR --tiles 4 --frames 120] [--fast 1]
 //! ```
 
 use std::collections::HashMap;
 use std::time::Instant;
 
 use irys_diff::look::openpbr::OpenPbr;
+use irys_diff::look::fast::{FastOpts, FastRgb};
 use irys_diff::look::pinhole::Pinhole;
 use irys_diff::look::scene::{Camera, Instance, LookScene, Material, Mesh, mask};
 use irys_diff::look::scene_gpu::{GpuLook, Opts};
@@ -267,6 +268,9 @@ fn main() {
     let quality: usize = a.num("quality", 1);
     let ref_spp: u32 = a.num("ref-spp", 1024);
     let batched: u32 = a.num("batched", 0);
+    // --fast 1: RGB through look::fast (fovea, half-res shading, temporal,
+    // à-trous, adaptation) instead of raw render_cameras
+    let fast_on: u32 = a.num("fast", 0);
     // --rgb 0: the depth pass only (the path tracer's pipeline is never built)
     let rgb: u32 = a.num("rgb", 1);
     let ctx = irys_diff::gpu::context().expect("gpu");
@@ -297,6 +301,8 @@ fn main() {
             let o = Opts { spp, max_bounces: bounces, regen: spp.min(16), ..Opts::default() };
             let ch = chunk.min(2 * n);
             let mut sen = Sensor::new(&g, (w, h), ch);
+            let fo = FastOpts { trace: o, ..FastOpts::default() };
+            let mut fast_rgb = (fast_on > 0 && rgb > 0).then(|| FastRgb::new(&g, 2 * n, fo));
             let (mut ti, mut td, mut tr, mut ts) = (vec![], vec![], vec![], vec![]);
             let mut tsplit = (0.0f64, 0.0f64);
             let mut depth_buf = vec![0f32; 2 * n * w * h];
@@ -324,6 +330,8 @@ fn main() {
                 let mut px = 0usize;
                 if rgb == 0 {
                     px = 2 * n * w * h * 3;
+                } else if let Some(f) = fast_rgb.as_mut() {
+                    px += f.render(&g, &cams).len();
                 } else if batched == 0 {
                     for c in cams.chunks(4096) {
                         px += g.render_batch(c, &o, false).iter().map(|f| f.rgb.len()).sum::<usize>();
@@ -372,12 +380,16 @@ fn main() {
                 std::fs::create_dir_all(dir).unwrap();
                 let side: usize = a.num("tiles", 4usize).min((n as f64).sqrt() as usize);
                 let rf = Opts { spp: ref_spp, max_bounces: 7, regen: 16, ..Opts::default() };
+                let mut vid_fast = (fast_on > 0).then(|| FastRgb::new(&g, side * side, FastOpts { exposure: None, ..fo }));
                 for f in 0..a.num("frames", 120usize) {
                     let t = 0.05 * f as f32;
                     g.set_instances(&placements(n, t)).unwrap();
                     let cams = cameras(&k, n, t);
                     let left: Vec<Camera> = cams.iter().step_by(2).take(side * side).copied().collect();
-                    let fast = g.render_cameras(&left, &o);
+                    let fast = match vid_fast.as_mut() {
+                        Some(f) => f.render(&g, &left),
+                        None => g.render_cameras(&left, &o),
+                    };
                     let conv = g.render_cameras(&left, &rf);
                     let (tw, th) = (2 * side * w + 8, side * h);
                     let mut img = vec![0f32; tw * th * 3];
@@ -415,7 +427,22 @@ fn main() {
                 // replicated rooms is in the error), and against N = 1.
                 let cams = cameras(&k, n, 0.05 * steps as f32);
                 let c0 = cams[0];
-                let fast = if batched == 0 { g.render_batch(&[c0], &o, false).remove(0).rgb } else { g.render_cameras(&[c0], &o) };
+                let fast = if fast_on > 0 {
+                    // the fast path as training sees it: a history over the
+                    // bench's moving frames, then this one (no adaptation, to
+                    // compare radiance)
+                    let mut f = FastRgb::new(&g, 1, FastOpts { exposure: None, ..fo });
+                    for s in 0..=steps {
+                        let t = 0.05 * s as f32;
+                        g.set_instances(&placements(n, t)).unwrap();
+                        f.render(&g, &cameras(&k, n, t)[..1]);
+                    }
+                    f.render(&g, &[c0])
+                } else if batched == 0 {
+                    g.render_batch(&[c0], &o, false).remove(0).rgb
+                } else {
+                    g.render_cameras(&[c0], &o)
+                };
                 let rf = Opts { spp: ref_spp, max_bounces: 7, regen: 16, ..Opts::default() };
                 let refi = g.render(&c0, &rf).rgb;
                 let deep = g.render(&c0, &Opts { spp: ref_spp, max_bounces: bounces, regen: 16, ..Opts::default() }).rgb;
