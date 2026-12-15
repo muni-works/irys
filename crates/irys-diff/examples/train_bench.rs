@@ -271,6 +271,8 @@ fn main() {
     // --fast 1: RGB through look::fast (fovea, half-res shading, temporal,
     // à-trous, adaptation) instead of raw render_cameras
     let fast_on: u32 = a.num("fast", 0);
+    // scene.wgsl's PF_* switches, for profiling the trace (0: normal)
+    let prof_bits: u32 = a.num("prof", 0);
     // --rgb 0: the depth pass only (the path tracer's pipeline is never built)
     let rgb: u32 = a.num("rgb", 1);
     let ctx = irys_diff::gpu::context().expect("gpu");
@@ -301,7 +303,7 @@ fn main() {
                     continue;
                 }
             };
-            let o = Opts { spp, max_bounces: bounces, regen: spp.min(16), ..Opts::default() };
+            let o = Opts { spp, max_bounces: bounces, regen: spp.min(16), prof: prof_bits, ..Opts::default() };
             let ch = chunk.min(2 * n);
             let mut sen = Sensor::new(&g, (w, h), ch);
             let fo = FastOpts { trace: o, ..FastOpts::default() };
