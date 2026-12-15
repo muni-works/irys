@@ -12,6 +12,7 @@
 //! cargo run --release -p irys-diff --features gpu,assets --example train_bench -- \
 //!     [--envs 64,512,4096] [--size 160x120] [--spp 1] [--bounces 2] [--steps 5] \
 //!     [--chunk 256] [--quality 1] [--ref-spp 1024] [--batched 1] [--rgb 0]
+//!     [--rgb-video DIR --tiles 4 --frames 120]
 //! ```
 
 use std::collections::HashMap;
@@ -363,6 +364,34 @@ fn main() {
                     let mut b = format!("P5\n{tw} {th}\n255\n").into_bytes();
                     b.extend(img);
                     std::fs::write(std::path::Path::new(dir).join(format!("{f:04}.pgm")), b).unwrap();
+                }
+            }
+            if let Some(dir) = a.0.get("rgb-video") {
+                // fast (`o`, batched) vs converged (`--ref-spp`, 7 bounces) for the
+                // first side² envs' left eyes, tiled; one PPM per step, fast left
+                std::fs::create_dir_all(dir).unwrap();
+                let side: usize = a.num("tiles", 4usize).min((n as f64).sqrt() as usize);
+                let rf = Opts { spp: ref_spp, max_bounces: 7, regen: 16, ..Opts::default() };
+                for f in 0..a.num("frames", 120usize) {
+                    let t = 0.05 * f as f32;
+                    g.set_instances(&placements(n, t)).unwrap();
+                    let cams = cameras(&k, n, t);
+                    let left: Vec<Camera> = cams.iter().step_by(2).take(side * side).copied().collect();
+                    let fast = g.render_cameras(&left, &o);
+                    let conv = g.render_cameras(&left, &rf);
+                    let (tw, th) = (2 * side * w + 8, side * h);
+                    let mut img = vec![0f32; tw * th * 3];
+                    for (half, src) in [(0usize, &fast), (1, &conv)] {
+                        for (c, im) in src.chunks(w * h * 3).enumerate() {
+                            let x0 = half * (side * w + 8) + (c % side) * w;
+                            let y0 = (c / side) * h;
+                            for p in 0..w * h {
+                                let q = ((y0 + p / w) * tw + x0 + p % w) * 3;
+                                img[q..q + 3].copy_from_slice(&im[p * 3..p * 3 + 3]);
+                            }
+                        }
+                    }
+                    write_ppm(&std::path::Path::new(dir).join(format!("{f:04}.ppm")), tw, th, &img);
                 }
             }
             println!(

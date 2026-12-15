@@ -3890,6 +3890,26 @@ repro (WGSL + naga SPIR-V, both variants) is in
 `crates/irys-diff/tests/data/nvidia-const-array/` for filing with NVIDIA,
 or with naga, since it could copy only the indexed element.
 
+### RGB on the 3090 after the fix (T2, measured)
+
+`train_bench --size 160x120 --steps 5`, 1 spp, 2 bounces, stereo RGB + depth
+per env-frame, shared 3090 (load ~45, 22 GB in use by other jobs):
+
+| envs | `render_batch` (per camera) | `render_cameras` (batched) | rgb ms/step (batched) |
+|---|---|---|---|
+| 64 | 1415 env-frames/s | 1285 | 44 |
+| 512 | 446 | 851 | 567 |
+| 4096 | — | 832 | 4525 |
+
+Batching is 1.9× at 512 envs and is flat per env from 512 up (≈1.1 ms/env),
+so the limit is path-tracing throughput (~35 Mpix·spp/s), not dispatch.
+**T2 is not met**: RGB is ~12× short of 10k env-frames/s. Quality for env 0
+against 1024 spp, 7 bounces: relMSE 1.00 (64 envs), 1.08 (512), 1.49 (4096);
+bounce-truncation bias 0.067. The rise at 4096 is the cost of N replicated
+lights. Raw 1 spp frames are mostly speckle (`train_bench --rgb-video`), so
+a denoiser or raster primary pass is the next lever before RL can use RGB.
+Tests on the 3090: `look_scene` 7/7, `m1` 6/6, `train` 2/2.
+
 ### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
 
 `vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront
