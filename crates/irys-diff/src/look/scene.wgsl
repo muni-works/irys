@@ -176,9 +176,11 @@ fn rand(s: ptr<function, vec2<u32>>) -> f32 {
 //
 // Burley's shuffled, Owen-scrambled Sobol: a path draws 4-tuples, each
 // tuple its own scramble of dimensions 0-3 keyed by (pixel, tuple), the
-// sample index shuffled per tuple. `SOBOL_T`, `QKEY` (the host splices them
-// in from `qmc::byte_tables` / `value_keys`) and `SPEC_CDF`
-// (`qmc::Spectral`, the wavelength CDF by film response) are module constants.
+// sample index shuffled per tuple. The byte tables and scramble keys are the
+// `sobq` storage buffer at binding 56 (`gpu::sobol_words`, keys at
+// `QKEY_OFF`); a module-constant table made NVIDIA's compiler lose the device
+// (`gpu::sobol_binding`). `SPEC_CDF` (`qmc::Spectral`, the wavelength CDF by
+// film response) stays a module constant.
 
 const S_SOBOL: u32 = 1u;
 const S_SPECTRAL: u32 = 2u;
@@ -212,10 +214,10 @@ fn sobol(i: u32, d: u32) -> u32 {
         return reverseBits(i);
     }
     let t = (d - 1u) * 1024u;
-    return SOBOL_T[t + (i & 255u)]
-        ^ SOBOL_T[t + 256u + ((i >> 8u) & 255u)]
-        ^ SOBOL_T[t + 512u + ((i >> 16u) & 255u)]
-        ^ SOBOL_T[t + 768u + (i >> 24u)];
+    return sobq[t + (i & 255u)]
+        ^ sobq[t + 256u + ((i >> 8u) & 255u)]
+        ^ sobq[t + 512u + ((i >> 16u) & 255u)]
+        ^ sobq[t + 768u + (i >> 24u)];
 }
 
 // The path's tuple counter and pixel key.
@@ -233,7 +235,7 @@ fn draw4(rng: ptr<function, vec2<u32>>) -> vec4<f32> {
     let j = owen(q_sample, seed);
     var u = vec4<f32>(0.0);
     for (var d = 0u; d < 4u; d = d + 1u) {
-        let x = owen(sobol(j, d), qhash(seed ^ QKEY[d]));
+        let x = owen(sobol(j, d), qhash(seed ^ sobq[QKEY_OFF + d]));
         u[d] = f32(x >> 8u) * (1.0 / 16777216.0);
     }
     return u;

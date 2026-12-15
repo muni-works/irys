@@ -3865,6 +3865,31 @@ workgroup variable and atomic removed still fails. So the driver (580.196)
 fails on valid SPIR-V. Not fixed; open options are a newer driver, another
 NVIDIA box to confirm, or splitting the megakernel.
 
+### The NVIDIA kernel bug, found and fixed (2026-12-15, later still)
+
+The construct is the Sobol table. `SOBOL_T` (3072 words) and `QKEY` were
+module `const` arrays spliced into the look module and indexed at run time
+in `sobol`. naga lowers every run-time index into a `const` array to a
+Function-storage copy: `OpVariable %_ptr_Function__arr_uint_uint_3072` plus
+an `OpStore` of the whole composite. That is four 12 KiB local copies per
+`sobol` call, inlined along `trace`'s path loop, and the 580.196 compiler
+faults on it. It is the same bug the wavefront already avoided in `bounce`
+(`gpu::sobol_offsets`, the `qtab` buffer); the look kernel kept the
+`const`. A greedy reducer that stubs one helper at a time while the crash
+holds kept `owen`, `sobol` and `draw4` alive. The proof is an A/B pair: the same
+module with `SOBOL_T` as `var<storage, read>` builds, and the `const` version
+loses the device. A small kernel with the same table, with or without ray
+queries, builds, so the earlier non-monotone stubbing results were the kernel's
+size crossing a threshold, not separate bugs.
+
+Fix: the look module reads the table and keys from a storage buffer,
+`sobq` at binding 56 (`gpu::sobol_words`, `gpu::sobol_binding`). The words
+are unchanged, so the stream is the CPU's word for word. The Mac Metal
+tests (`look_scene`, `m1`, `train`: 15 of 15) pass before and after. The
+repro (WGSL + naga SPIR-V, both variants) is in
+`crates/irys-diff/tests/data/nvidia-const-array/` for filing with NVIDIA,
+or with naga, since it could copy only the indexed element.
+
 ### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
 
 `vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront

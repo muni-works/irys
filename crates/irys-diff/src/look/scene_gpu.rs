@@ -297,7 +297,7 @@ pub(super) fn pack_material(m: &Material, portal_off: Option<u32>) -> [[f32; 4];
 pub(super) fn module_source() -> String {
     format!(
         "enable wgpu_ray_query;\n{}{}\n{SHADER}\n{}\n{SPLAT}",
-        crate::gpu::sobol_const(),
+        crate::gpu::sobol_binding(56),
         spec_const(),
         GUIDE.replace("params.", "P.")
     )
@@ -708,6 +708,7 @@ impl GpuLook {
         let b_env = init("look env", bytemuck::cast_slice(&envt));
         let b_ltree = init("look light tree", bytemuck::cast_slice(&ltree));
         let b_ltrail = init("look light trails", bytemuck::cast_slice(&ltrail));
+        let b_sobol = init("look sobol tables", bytemuck::cast_slice(&crate::gpu::sobol_words()));
         let (w, h) = scene.size;
         let pixels = w * h;
         let storage = |label: &str, bytes: u64| {
@@ -744,7 +745,7 @@ impl GpuLook {
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("look"),
             entries: &(0..16u32)
-                .chain(50..56)
+                .chain(50..57)
                 .chain(60..64)
                 .map(|b| wgpu::BindGroupLayoutEntry {
                     binding: b,
@@ -788,7 +789,7 @@ impl GpuLook {
         };
         let probe_pipe = mk("probe");
         let guide_pipe = mk("guide_build");
-        let bufs: [(u32, &wgpu::Buffer); 21] = [
+        let bufs: [(u32, &wgpu::Buffer); 22] = [
             (0, &params),
             (1, &b_tris),
             (2, &b_inst),
@@ -810,6 +811,7 @@ impl GpuLook {
             (53, &g_rec),
             (54, &g_nrec),
             (55, &g_cnt),
+            (56, &b_sobol),
         ];
         let mut ents: Vec<wgpu::BindGroupEntry> = bufs
             .iter()

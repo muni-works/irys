@@ -70,17 +70,23 @@ fn wavefront_src(hw: bool, rest: &str) -> String {
     }
 }
 
-/// `qmc::byte_tables` (dimensions 1–3, four byte tables each) and
-/// `qmc::value_keys` as WGSL module constants, so the device's direction
-/// numbers and scramble keys are the CPU's by construction.
-pub(crate) fn sobol_const() -> String {
-    let words: Vec<String> = crate::qmc::byte_tables().iter().map(|w| format!("{w}u")).collect();
-    let keys: Vec<String> = crate::qmc::value_keys().iter().map(|w| format!("{w}u")).collect();
+/// `qmc::byte_tables` (dimensions 1–3, four byte tables each) then
+/// `qmc::value_keys`: the look kernel's Sobol storage buffer, so the device's
+/// direction numbers and scramble keys are the CPU's by construction.
+pub(crate) fn sobol_words() -> Vec<u32> {
+    let mut w = crate::qmc::byte_tables().to_vec();
+    w.extend_from_slice(&crate::qmc::value_keys());
+    w
+}
+/// The WGSL declaration of `sobol_words` at `binding`. Like the wavefront's
+/// `qtab`, it is a buffer and not a module-constant array: NVIDIA's Vulkan
+/// compiler (RTX 3090, driver 580.196) faults and loses the device compiling
+/// the look `trace` kernel when the 3072-word table is a `const` indexed at
+/// run time (`tests/data/nvidia-const-array/`).
+pub(crate) fn sobol_binding(binding: u32) -> String {
     format!(
-        "const SOBOL_T = array<u32, {}>({});\nconst QKEY = array<u32, 4>({});\n",
-        words.len(),
-        words.join(", "),
-        keys.join(", ")
+        "@group(0) @binding({binding}) var<storage, read> sobq: array<u32>;\nconst QKEY_OFF: u32 = {}u;\n",
+        crate::qmc::byte_tables().len()
     )
 }
 /// Where `sampler_tables` puts the Sobol byte tables and scramble keys, as
