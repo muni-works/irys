@@ -71,6 +71,10 @@ struct Params {
 // (triangle, power bits) from emit_off.w.
 @group(0) @binding(14) var<storage, read> ltree: array<vec4<f32>>;
 @group(0) @binding(15) var<storage, read> ltrail: array<u32>;
+// The training batch (`train.rs`): 4 vec4 per camera (eye + tan_half, fwd,
+// right, up); thread px is camera px / (w h), pixel px % (w h). One vec4:
+// not batched (the camera is P's).
+@group(0) @binding(63) var<storage, read> bcams: array<vec4<f32>>;
 
 const PF_STATS: u32 = 1u;      // count rays, candidates, classes, occupancy
 const PF_NO_NEE: u32 = 2u;     // no next-event estimation
@@ -1757,6 +1761,14 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
         q_pixel = qhash2(px, P.seed.x ^ qhash(P.seed.y ^ P.samp.w));
         let nsamp = max(P.samp.z, 1u);
         let w = P.size.x;
+        let batched = arrayLength(&bcams) > 1u;
+        let ppc = P.size.x * P.size.y;
+        let ci = select(0u, px / ppc, batched) * 4u;
+        let lpx = select(px, px % ppc, batched);
+        let c_eye = select(P.eye, bcams[min(ci, arrayLength(&bcams) - 1u)], batched);
+        let c_fwd = select(P.fwd.xyz, bcams[min(ci + 1u, arrayLength(&bcams) - 1u)].xyz, batched);
+        let c_right = select(P.right.xyz, bcams[min(ci + 2u, arrayLength(&bcams) - 1u)].xyz, batched);
+        let c_up = select(P.up.xyz, bcams[min(ci + 3u, arrayLength(&bcams) - 1u)].xyz, batched);
         let fw = f32(P.size.x);
         let fh = f32(P.size.y);
         let clampv = P.fwd.w;
@@ -1818,12 +1830,12 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                         lam[k] = 380.0 + 400.0 * (v - floor(v));
                     }
                 }
-                let xs = f32(px % w) + u_cam.y;
-                let ys = f32(px / w) + u_cam.z;
-                let sx = (2.0 * xs / fw - 1.0) * P.eye.w * fw / fh;
-                let sy = (1.0 - 2.0 * ys / fh) * P.eye.w;
-                ro = P.eye.xyz;
-                rd = normalize(P.fwd.xyz + P.right.xyz * sx + P.up.xyz * sy);
+                let xs = f32(lpx % w) + u_cam.y;
+                let ys = f32(lpx / w) + u_cam.z;
+                let sx = (2.0 * xs / fw - 1.0) * c_eye.w * fw / fh;
+                let sy = (1.0 - 2.0 * ys / fh) * c_eye.w;
+                ro = c_eye.xyz;
+                rd = normalize(c_fwd + c_right * sx + c_up * sy);
                 tp = vec4<f32>(1.0);
                 q = vec4<f32>(1.0);
                 rad = vec4<f32>(0.0);
@@ -1847,7 +1859,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
             }
             iter = iter + 1u;
             if (cam_seg) {
-                let g = splat_segment(ro, rd, P.eye.w * length(P.right.xyz) * 2.0 / (fh * length(P.fwd.xyz)), 0.0, select(3.4e38, s.t, s.ok));
+                let g = splat_segment(ro, rd, c_eye.w * length(c_right) * 2.0 / (fh * length(c_fwd)), 0.0, select(3.4e38, s.t, s.ok));
                 let lh = hats(splat_linear(g));
                 for (var k = 0u; k < NW; k = k + 1u) {
                     rad[k] = rad[k] + tp[k] * lifth(lh, lam[k]) / qbar(q);
@@ -2143,7 +2155,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
     // The frame's mean spectrum: each workgroup adds its fixed-point bins
     // to slots of its own.
     workgroupBarrier();
-    if (li < BINS) {
+    if (li < BINS && arrayLength(&bcams) <= 1u) {
         let g = (P.seed.w / 64u) + wid.x;
         spec[g * BINS + li] = spec[g * BINS + li] + f32(atomicLoad(&wg_spec[li])) / SPEC_FIX;
     }

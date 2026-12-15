@@ -29,6 +29,9 @@ pub mod scene_gpu;
 pub mod batch;
 #[cfg(all(feature = "gpu", feature = "assets"))]
 pub mod instances;
+// The training batch: every env's cameras in one wide dispatch.
+#[cfg(all(feature = "gpu", feature = "assets"))]
+pub mod train;
 #[cfg(feature = "assets")]
 pub mod pinhole;
 #[cfg(all(feature = "gpu", feature = "assets"))]

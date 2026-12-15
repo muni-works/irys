@@ -3697,3 +3697,81 @@ by `PlyCloud`.
    1.5 M splats. The classroom stopped growing at ~1 M by step 15 000.
 5. Dense Adam: every splat's moments move every step (torch's behaviour),
    ≈ 1 M × 60 parameters per step on the device.
+
+## Training batch (2026-12-15)
+
+Goal: render RL observations inside training, not just films — thousands
+of envs sharing one scene, each with its own robot pose, every step.
+
+### The benchmark (`examples/train_bench`)
+
+N envs are N placements of one room in one TLAS, 40 m apart (M1's "M
+scenes"): per env a 6 × 6 × 3 m room (floor, ceiling, four walls, a 1.2 m
+ceiling emitter, three boxes: 10 placements) and a 20-link robot (boxes and
+spheres) that walks and swings its arms, its phase its own. A stereo head
+(6 cm baseline, ~90° horizontal) per env, panning slowly. A **step** is
+`set_instances` with every robot moved, the depth pass for every camera,
+the RGB pass (unless `--rgb 0`), and readback of all of it to the host,
+in steady state (median of 5 steps after one warm-up). An **env-frame** is
+one env's observation for one step: each eye's depth (f32, metres along the
+ray) and, with RGB on, each eye's linear RGB.
+
+```text
+cargo run --release -p irys-diff --features gpu,assets --example train_bench -- \
+    --envs 64,512,4096 --size 160x120 --rgb 0
+```
+
+### Pre-registered targets (before any lever)
+
+Hardware: mew's RTX 3090 (Vulkan, driver 580.196), **shared**: llama-server
+and others hold 22.5 of its 24 GB and the host's load average is 25–35, so
+every number below carries that contention.
+
+- **T1, depth (primary visibility):** ≥ **10 000 env-frames/s** at
+  160 × 120 with **4096 envs** (8192 cameras, 122 880 placements), stereo
+  depth to the host, `set_instances` included. Quality floor: exact — depth
+  bit-identical to the same cameras rendered by `Sensor` with a TLAS built
+  from scratch (M1's identity, kept by `tests/m1.rs`). A miss is < 10 000.
+- **T2, RGB:** ≥ 10 000 env-frames/s at 160 × 120 with stereo RGB + depth,
+  relMSE ≤ 0.1 against a 1024-spp, 7-bounce render of the same env. Not
+  measurable on mew today (below); stated so it is not set after the fact.
+
+Baseline (this commit, `--rgb 0`, env-frames/s; ms are medians):
+
+| size | envs | placements | `set_instances` ms | depth ms | step ms | env-frames/s |
+|---|---|---|---|---|---|---|
+| 160×120 | 64 | 1 920 | 2.9 | 14.9 | 17.8 | 3 595 |
+| 160×120 | 512 | 15 360 | 100 | 110 | 209 | 2 447 |
+| 160×120 | 4096 | 122 880 | 7 630 | 1 162 | 8 716 | **470** |
+| 320×240 | 64 | 1 920 | 3.2 | 46.9 | 50.2 | 1 276 |
+| 320×240 | 512 | 15 360 | 153 | 514 | 677 | 756 |
+| 320×240 | 4096 | 122 880 | 9 173 | 4 955 | 14 719 | 278 |
+
+### The look kernel does not build on NVIDIA Vulkan (pre-existing)
+
+`GpuLook::new` lost the device on mew: `vkCreateComputePipelines` for the
+scene kernel's `trace` entry returns an error wgpu-hal maps to "Unexpected
+error variant (driver implementation is at fault)" after 5–15 s of
+compile, and every buffer made afterwards is invalid. Clean `main` fails
+the same way (`tests/look_scene.rs`: 7 of 7). The kernel had only ever run
+through Metal. What is known:
+
+- `probe`, `guide_build` and the sensor's `aov` (same module + sensor.wgsl)
+  build; `GpuPrb`'s wavefront kernels build and trace with hardware ray
+  queries (`irys-bench rtcheck`: hw and sw walks agree).
+- Not the ray queries as such: with `trace_ray`, `shadow` and
+  `splat_segment` all replaced by stubs that read storage (so the shading
+  stays live), it still fails. Bounds checks off
+  (`ShaderRuntimeChecks::unchecked`), `SPLAT_K` 2, and stubbing the BSDF,
+  light sampling, lobe sampling, guiding or the light tree one at a time:
+  still fails.
+- Cut after the camera ray (everything past `trace_ray` dead): still fails;
+  with either `trace_ray` or `splat_segment` stubbed on top of that it
+  builds; with both stubbed it fails again. Deterministic over three runs
+  each, driver shader cache off. Non-monotone like that, it looks like a
+  driver compiler bug rather than one construct; not isolated further
+  (no `spirv-val` on mew).
+
+Until it is, `GpuLook` compiles `trace` on first use (`OnceLock`), so the
+sensor kernel and `set_instances` — the depth half of the bench — run on
+NVIDIA, and nothing that only needs depth pays for the path tracer.
