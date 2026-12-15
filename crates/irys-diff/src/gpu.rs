@@ -56,6 +56,7 @@ const RT: &str = include_str!("gpu/rt.wgsl");
 const COMPACT: &str = include_str!("gpu/compact.wgsl");
 
 mod rt;
+pub mod pose;
 
 /// The wavefront's WGSL: with the hardware walk compiled in when the device
 /// has ray queries (`rt.wgsl`, chosen per pass by `Params::rt`), else the
