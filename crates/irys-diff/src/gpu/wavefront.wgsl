@@ -117,6 +117,9 @@ struct Path {
 @group(0) @binding(25) var<storage, read> geo: array<vec4<f32>>;
 // Phase 2d: the camera-plane points of a point-mode frame (`Scene::set_points`).
 @group(0) @binding(26) var<storage, read> points_in: array<vec2<f32>>;
+// The training batch: with `points` == 2, each point's own primary ray
+// (origin, direction: two vec4) instead of the camera's.
+@group(0) @binding(37) var<storage, read> rays_in: array<vec4<f32>>;
 // Phase 3: emitter triangles in world space, three vec4 each — (v0, cdf),
 // (v1, 0), (v2, 0) — the cumulative area share light sampling picks by.
 @group(0) @binding(40) var<storage, read> lights: array<vec4<f32>>;
@@ -983,10 +986,15 @@ fn gen(@builtin(global_invocation_id) gid: vec3<u32>) {
         sx = points_in[g].x;
         sy = points_in[g].y;
     }
-    let d = normalize(params.fwd.xyz + params.right.xyz * sx + params.up.xyz * sy);
+    var d = normalize(params.fwd.xyz + params.right.xyz * sx + params.up.xyz * sy);
+    var o = params.eye.xyz;
+    if (params.points == 2u) {
+        o = rays_in[2u * g].xyz;
+        d = normalize(rays_in[2u * g + 1u].xyz);
+    }
     lams[g] = lam;
     paths[i] = Path(
-        vec4<f32>(params.eye.xyz, 0.0),
+        vec4<f32>(o, 0.0),
         vec4<f32>(d, 1.0),   // .w: the roulette's θ-free throughput proxy
         vec4<f32>(1.0),
         vec4<f32>(0.0),

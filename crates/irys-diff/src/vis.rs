@@ -1027,6 +1027,13 @@ impl EdgeSamples {
     /// points frame lays them out, generator `seed`) and the loss adjoint
     /// per pixel channel.
     pub fn gradient(&self, scene: &Scene, seed: u64, l: &[f64], d_img: &[f64]) -> Vec<f64> {
+        self.gradient_at(scene, seed, 0, l, d_img)
+    }
+
+    /// [`Self::gradient`] for pairs that sat at pair `first` onward of a
+    /// larger points frame ([`boundary_batch`]): their wavelengths are keyed
+    /// by the frame's pair index. `l` is this set's own slice.
+    pub fn gradient_at(&self, scene: &Scene, seed: u64, first: usize, l: &[f64], d_img: &[f64]) -> Vec<f64> {
         let nw = scene.wavelengths;
         assert_eq!(l.len(), 2 * self.len() * nw, "L of the points frame");
         let np = self.weight.first().map_or(0, Vec::len);
@@ -1035,7 +1042,7 @@ impl EdgeSamples {
             if wt.iter().all(|&x| x == 0.0) {
                 continue;
             }
-            let lam: [f64; HERO] = wavelengths(Rng::new(seed, i as u64).uniform(), nw);
+            let lam: [f64; HERO] = wavelengths(Rng::new(seed, (first + i) as u64).uniform(), nw);
             let mut s = 0.0;
             for k in 0..nw {
                 let d = l[2 * i * nw + k] - l[(2 * i + 1) * nw + k];
@@ -1070,6 +1077,69 @@ pub fn boundary(
     let l = trace(scene);
     scene.set_points(None);
     (es.gradient(scene, seed, &l, d_img), es)
+}
+
+/// One item of a [`boundary_batch`]: a rig moving its own placements (one
+/// env's copy of the robot, say), its pose, its camera ([`Scene::camera`]'s
+/// tuple) and the loss adjoint of its image.
+pub struct BatchItem<'a> {
+    /// The item's rig (its own placements).
+    pub rig: &'a Rig<'a>,
+    /// Its pose.
+    pub phi: &'a [f64],
+    /// Its pinhole: eye, forward, right, up, `tan` of the half field of view.
+    pub camera: (Point3, Vec3, Vec3, Vec3, f64),
+    /// `∂ℒ/∂image` per pixel channel of this item's camera.
+    pub d_img: &'a [f64],
+}
+
+/// [`boundary`] for B items in one trace: every item posed, its edges
+/// sampled from its own camera, and all pairs traced in **one** points
+/// frame with per-point rays ([`Scene::set_point_rays`]) — one `GpuPrb`
+/// forward for the batch instead of B. Returns each item's `∂ℒ/∂φ` edge
+/// term. `scene`'s camera and point state are left as they came; the
+/// items' poses stay applied.
+pub fn boundary_batch(
+    scene: &mut Scene,
+    edges: &Edges,
+    items: &[BatchItem],
+    n: usize,
+    seed: u64,
+    trace: impl FnOnce(&Scene) -> Vec<f64>,
+) -> (Vec<Vec<f64>>, Vec<EdgeSamples>) {
+    let cam0 = scene.camera();
+    for it in items {
+        it.rig.pose(scene, it.phi);
+    }
+    let (mut pts, mut rays, mut sets) = (Vec::new(), Vec::new(), Vec::new());
+    for (b, it) in items.iter().enumerate() {
+        let (e, f, r, u, t) = it.camera;
+        scene.set_camera(e, f, r, u, t);
+        let es = EdgeSamples::new(scene, edges, it.rig, it.phi, n, seed ^ (b as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        for p in es.points() {
+            let d = f + r * p[0] + u * p[1];
+            rays.push(([e.x, e.y, e.z], [d.x, d.y, d.z]));
+        }
+        pts.extend_from_slice(es.points());
+        sets.push(es);
+    }
+    scene.set_points(Some(pts));
+    scene.set_point_rays(Some(rays));
+    let l = trace(scene);
+    scene.set_points(None);
+    let nw = scene.wavelengths;
+    let mut first = 0;
+    let mut out = Vec::with_capacity(items.len());
+    for (it, es) in items.iter().zip(&sets) {
+        let (e, f, r, u, t) = it.camera;
+        scene.set_camera(e, f, r, u, t);
+        let span = 2 * es.len() * nw;
+        out.push(es.gradient_at(scene, seed, first, &l[2 * first * nw..2 * first * nw + span], it.d_img));
+        first += es.len();
+    }
+    let (e, f, r, u, t) = cam0;
+    scene.set_camera(e, f, r, u, t);
+    (out, sets)
 }
 
 /// [`boundary`] with candidate importance from `vis` (built for the

@@ -341,6 +341,7 @@ pub struct GpuPrb {
     ids: wgpu::Buffer,
     geo: wgpu::Buffer,
     points: wgpu::Buffer,
+    rays: wgpu::Buffer,
     /// Phase 3: emitter triangles (`pack_lights`).
     lights: wgpu::Buffer,
     /// ReSTIR DI: this frame's G-buffer, the previous one's, this frame's
@@ -703,6 +704,7 @@ impl GpuPrb {
         let ids = init("prim ids", bytemuck::cast_slice(&ids), room / 4);
         let geo = init("prims", bytemuck::cast_slice(&geo), 0);
         let points = storage("points", scene.points().map_or(0, |p| p.len() as u64 * 8));
+        let rays = storage("point rays", scene.points().map_or(0, |p| p.len() as u64 * 32));
         let lights = init("lights", bytemuck::cast_slice(&pack_lights(scene)), 0);
         let qtab = init("sampler tables", bytemuck::cast_slice(&sampler_tables()), 0);
         // ReSTIR DI: G-buffers (three vec4 per slot) and reservoirs (two),
@@ -857,6 +859,7 @@ impl GpuPrb {
                     (0, &params),
                     (1, &path_buf),
                     (26, &points),
+                    (37, &rays),
                     (54, &g_nrec),
                     (56, &qtab),
                     (72, &lams),
@@ -999,6 +1002,7 @@ impl GpuPrb {
             ids,
             geo,
             points,
+            rays,
             lights,
             restir: [g_cur, g_prev, r_a, r_prev],
             guide: [g_hist, g_cdf, g_ok, g_cnt],
@@ -1079,7 +1083,11 @@ impl GpuPrb {
             cap: self.paths,
             base,
             total: scene.paths() as u32,
-            points: scene.points().is_some() as u32,
+            points: match (scene.points(), scene.point_rays()) {
+                (None, _) => 0,
+                (Some(_), None) => 1,
+                (Some(_), Some(_)) => 2,
+            },
             rt: (self.accel.is_some() && self.hw) as u32,
             sun: {
                 let e = &scene.env;
@@ -1231,6 +1239,14 @@ impl GpuPrb {
                 "points frame size"
             );
             q.write_buffer(&self.points, 0, bytemuck::cast_slice(&p32));
+        }
+        if let Some(r) = scene.point_rays() {
+            let r32: Vec<[f32; 8]> = r
+                .iter()
+                .map(|(o, d)| [o[0] as f32, o[1] as f32, o[2] as f32, 0.0, d[0] as f32, d[1] as f32, d[2] as f32, 0.0])
+                .collect();
+            assert!(r32.len() as u64 * 32 <= self.rays.size(), "point rays frame size");
+            q.write_buffer(&self.rays, 0, bytemuck::cast_slice(&r32));
         }
         for c in 0..self.chunks {
             q.write_buffer(

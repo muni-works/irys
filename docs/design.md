@@ -3874,3 +3874,28 @@ kept across seeds) against central differences of the box's silhouette:
 samples, mew: **10.4 ms per gradient on the device, 17.3 ms on the CPU**
 (the host's edge sampling is the rest). Batched forward/replay over B
 (placement, camera) sets and the device interior term are not started.
+
+### Batched edge term: one trace for B items (`vis::boundary_batch`)
+
+`Scene::set_point_rays` gives every point of a points frame its own world
+ray (CPU `camera_ray` and the device's `gen`, binding 37, `points == 2`),
+so B items — each its own rig (its env's copy of the robot), pose and
+camera — trace all their edge pairs in **one** `GpuPrb::forward`.
+`EdgeSamples::gradient_at` keys wavelengths by the item's first pair in the
+frame. Without point rays, every path is bit-for-bit what it was.
+
+`phase2d::batched_edge_term_matches_central_differences` (8 boxes in 8 envs
+40 m apart, 8192 samples each, mew):
+
+- each item's device edge term equals the CPU's on the same frame (rel <
+  2e-3, all items, all φ);
+- averaged over 8 items × 6 seeds: φ0 +6.137 ± 0.086 vs central +5.927
+  (z +2.5), φ1 +0.262 ± 0.027 vs +0.236, φ2 −7.679 ± 0.016 vs −7.728
+  (z +3.1), inside the CPU test's tolerance;
+- **time: no win yet.** One batch 104 ms, of which the device trace is
+  9.7 ms; eight separate calls 89 ms, traces 8.2 ms. The host's edge
+  sampling (`EdgeSamples::new`: per-sample rig differencing and
+  projection, per item) is ~90 % of a gradient. Batching the trace is the
+  right shape, but the lever is putting the sampling on the device too
+  (`GpuEdges`, phase 2e, exists for one camera; it needs the per-item
+  camera and rig), then the interior term (kosm's step 3).

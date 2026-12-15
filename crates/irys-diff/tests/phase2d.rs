@@ -480,6 +480,127 @@ mod gpu_tier {
         }
     }
 
+    /// The training batch's gradient (`vis::boundary_batch`): B boxes in B
+    /// envs 40 m apart, each its own rig and camera, all edge pairs in one
+    /// points frame with per-point rays. Each item's device edge term equals
+    /// the CPU's on the same frame; averaged over items and seeds it meets
+    /// the single box's central differences; one batched trace against B.
+    #[test]
+    fn batched_edge_term_matches_central_differences() {
+        let ctx = device!();
+        let (w, h, b_n) = (40, 30, 8usize);
+        let phi = [0.15, 0.5, 0.2];
+        let g = Weighted::new(w, h);
+        // the reference: one box, central differences
+        let mut one = box_scene(w, h, 1);
+        let rig0 = box_rig();
+        rig0.pose(&mut one, &phi);
+        let cd = grid_central(&mut one, &rig0, &phi, &g, 48, 0.05);
+        // B copies
+        let mut s = Scene::instanced(
+            vec![opaque(prb::cuboid(0.7, 0.45, 0.55))],
+            (0..b_n).map(|_| Placement::new(0, Transform::identity())).collect(),
+            None,
+            (w, h),
+            1,
+            (Point3::new(0.0, -4.5, 2.2), Point3::new(0.0, 0.0, 0.8)),
+            20.0,
+        );
+        s.depth = 1;
+        let (e0, f, r, u, t) = s.camera();
+        let rigs: Vec<Rig> = (0..b_n)
+            .map(|b| {
+                let ox = 40.0 * b as f64;
+                Rig {
+                    moving: vec![b],
+                    place: Box::new(move |p: &[f64]| {
+                        vec![Transform::translation(ox, 0.0, 0.0).then(&box_rig().place.as_ref()(p)[0])]
+                    }),
+                }
+            })
+            .collect();
+        let items: Vec<vis::BatchItem> = rigs
+            .iter()
+            .enumerate()
+            .map(|(b, rig)| vis::BatchItem {
+                rig,
+                phi: &phi,
+                camera: (e0 + Vec3::new(40.0 * b as f64, 0.0, 0.0), f, r, u, t),
+                d_img: &g.0,
+            })
+            .collect();
+        for it in &items {
+            it.rig.pose(&mut s, it.phi);
+        }
+        let edges = Edges::new(&s);
+        let n = 8192;
+        // size the wavefront by one batch's points
+        let (_, sets) = vis::boundary_batch(&mut s, &edges, &items, n, 100, |s| vec![0.0; s.points().unwrap().len() * s.wavelengths]);
+        let total: usize = sets.iter().map(|e| 2 * e.len()).sum();
+        s.set_points(Some(vec![[0.0, 0.0]; total.max(2 * n * b_n)]));
+        let mut gp = GpuPrb::new(ctx, &s);
+        s.set_points(None);
+        let mut k = Kernels::new(2 * n * b_n * s.wavelengths, true);
+        let seeds = 6u64;
+        let (mut runs, mut tb, mut ttr) = (Vec::new(), 0.0, 0.0);
+        for sd in 0..seeds {
+            let t0 = std::time::Instant::now();
+            let (gg, _) = vis::boundary_batch(&mut s, &edges, &items, n, 100 + sd, |s| {
+                let t = std::time::Instant::now();
+                let l = gpu::widen(&gp.forward(s, &THETA, 100 + sd));
+                ttr += t.elapsed().as_secs_f64();
+                l
+            });
+            tb += t0.elapsed().as_secs_f64();
+            if sd == 0 {
+                let (gc, _) = vis::boundary_batch(&mut s, &edges, &items, n, 100, |s| prb::forward(s, &THETA, 100, &mut k).0);
+                for (bi, (a, c)) in gg.iter().zip(&gc).enumerate() {
+                    for j in 0..3 {
+                        assert!(rel(a[j], c[j]) < 2e-3, "item {bi} φ{j}: device {} cpu {}", a[j], c[j]);
+                    }
+                }
+            }
+            runs.extend(gg);
+        }
+        // B single-item traces for the same work
+        let t0 = std::time::Instant::now();
+        let mut gp1 = {
+            let es = vis::EdgeSamples::new(&s, &edges, &rigs[0], &phi, n, 1);
+            s.set_points(Some(es.points().to_vec()));
+            let g1 = GpuPrb::new(ctx, &s);
+            s.set_points(None);
+            g1
+        };
+        let tsetup = t0.elapsed().as_secs_f64();
+        let mut ts_tr = 0.0;
+        let t0 = std::time::Instant::now();
+        for it in &items {
+            let (e, f, r, u, t) = it.camera;
+            s.set_camera(e, f, r, u, t);
+            let _ = vis::boundary(&mut s, &edges, it.rig, it.phi, &g.0, n, 7, |s| {
+                let t = std::time::Instant::now();
+                let l = gpu::widen(&gp1.forward(s, &THETA, 7));
+                ts_tr += t.elapsed().as_secs_f64();
+                l
+            });
+        }
+        let ts = t0.elapsed().as_secs_f64();
+        let est = stats(&runs);
+        eprintln!(
+            "{b_n} items × {n} samples: batched {:.1} ms per batch (trace {:.1}), {b_n} separate {:.1} ms (trace {:.1}; setup {:.1} ms not counted)",
+            1e3 * tb / seeds as f64,
+            1e3 * ttr / seeds as f64,
+            1e3 * ts,
+            1e3 * ts_tr,
+            1e3 * tsetup
+        );
+        for j in 0..3 {
+            let z = (est.mean[j] - cd[j]) / est.stderr[j];
+            eprintln!("φ{j}: batched edge {:+.4} ± {:.4}, central {:+.4}, z {z:+.2}", est.mean[j], est.stderr[j], cd[j]);
+            assert!((est.mean[j] - cd[j]).abs() < 4.0 * est.stderr[j] + 0.03 * cd[j].abs(), "φ{j}: z {z}");
+        }
+    }
+
     /// Moving instances and re-uploading the geometry is the same frame as
     /// building the wavefront at the new pose.
     #[test]
