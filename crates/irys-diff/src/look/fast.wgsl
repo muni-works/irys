@@ -76,6 +76,23 @@ fn ray_dir(cb: u32, x: f32, y: f32) -> vec3<f32> {
     return normalize(cams[cb + 1u].xyz + cams[cb + 2u].xyz * sx + cams[cb + 3u].xyz * sy);
 }
 
+fn ray_dir_prev(cb: u32, x: f32, y: f32) -> vec3<f32> {
+    let w = f32(F.size.x);
+    let h = f32(F.size.y);
+    let t = pcams[cb].w;
+    let sx = (2.0 * x / w - 1.0) * t * w / h;
+    let sy = (1.0 - 2.0 * y / h) * t;
+    return normalize(pcams[cb + 1u].xyz + pcams[cb + 2u].xyz * sx + pcams[cb + 3u].xyz * sy);
+}
+
+// The world point of trace-resolution pixel q of global camera gc at depth d.
+fn tpos(gc: u32, q: u32, d: f32) -> vec3<f32> {
+    let r = F.size.x / F.size.z;
+    let x = q % F.size.z;
+    let y = q / F.size.z;
+    return cams[4u * gc].xyz + ray_dir(4u * gc, f32(x * r) + 0.5, f32(y * r) + 0.5) * d;
+}
+
 fn inverse3(m: mat3x3<f32>) -> mat3x3<f32> {
     let a = m[0];
     let b = m[1];
@@ -148,7 +165,13 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
                 let g = gprev[j];
                 let pd = gd(g);
                 let want = length(v);
-                if (hit(pd) && abs(pd - want) < 0.02 * want + 0.01 && dot(oct_unpack(g.y), oct_unpack(nrm)) > 0.9) {
+                // the same surface: last frame's point at that pixel lies on
+                // this point's tangent plane (a depth test alone rejects
+                // every grazing surface: its depth changes fast per pixel)
+                let qq = u32(qy) * F.size.z + u32(qx);
+                let Xp = pcams[pb].xyz + ray_dir_prev(pb, f32((qq % F.size.z) * r) + 0.5, f32((qq / F.size.z) * r) + 0.5) * pd;
+                let nn = oct_unpack(nrm);
+                if (hit(pd) && abs(dot(nn, X - Xp)) < 0.01 * want + 0.005 && abs(pd - want) < 0.1 * want && dot(oct_unpack(g.y), nn) > 0.9) {
                     let ph = unpack_h(hprev[j]);
                     n = min(ph.w + 1.0, NMAX);
                     let a = max(1.0 / n, F.par.x);
@@ -188,6 +211,8 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
         return;
     }
     let n0 = oct_unpack(g0.y);
+    let gc0 = F.info.y + c;
+    let P0 = tpos(gc0, p, d0);
     let l0 = lum(src0.xyz);
     // the luminance stop: the 3 × 3 spread of what is left of the noise
     // (SVGF's spatial variance): loose over speckle, tight where converged
@@ -214,7 +239,11 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let nh = max(src0.w, 1.0);
     let var_t = max(gm2(g0) - l0 * l0, 0.0) / nh;
     let var_s = var_l / nh;
-    let v = select(var_s, var_t, nh >= 4.0);
+    // a pixel whose samples were black a few frames running has a temporal
+    // variance of 0 and would refuse every neighbour, staying a dark dot:
+    // where it is far below its neighbourhood, the spatial spread stands in
+    let dark = l0 < 0.5 * (m1 / mn);
+    let v = select(var_s, select(var_t, max(var_t, var_s), dark), nh >= 4.0);
     let sig = 4.0 * sqrt(v) + 0.01 * l0 + 1.0e-4;
     var sum = vec3<f32>(0.0);
     var ws = 0.0;
@@ -228,7 +257,8 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
             let dq = gd(gq);
             if (!hit(dq)) { continue; }
             let cq = select(ta[c * tp + q], tb[c * tp + q], from_b).xyz;
-            let wz = exp(-abs(d0 - dq) / (0.02 * d0 * f32(s) + 1.0e-3));
+            // distance from the centre's tangent plane, not depth difference
+            let wz = exp(-abs(dot(n0, tpos(gc0, q, dq) - P0)) / (0.02 * d0 * f32(s) + 1.0e-3));
             let wn = pow(max(dot(n0, oct_unpack(gq.y)), 0.0), 32.0);
             let wl = exp(-abs(l0 - lum(cq)) / sig);
             let wk = kern(abs(dx)) * kern(abs(dy)) * wz * wn * wl;
@@ -261,6 +291,8 @@ fn upsample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     } else {
         let d = select(gdist[i], -1.0, emitter(gmat[i]));
         let n = oct_unpack(gnorm[i]);
+        let gcu = F.info.y + c;
+        let P = cams[4u * gcu].xyz + ray_dir(4u * gcu, f32(X) + 0.5, f32(Y) + 0.5) * d;
         let tx = (f32(X) + 0.5) / f32(r) - 0.5;
         let ty = (f32(Y) + 0.5) / f32(r) - 0.5;
         let x0 = i32(floor(tx));
@@ -280,7 +312,7 @@ fn upsample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
             if (hit(d) != hit(dq)) {
                 wg = 0.0;
             } else if (hit(d)) {
-                wg = exp(-abs(d - dq) / (0.02 * d + 1.0e-3)) * pow(max(dot(n, oct_unpack(gq.y)), 0.0), 16.0);
+                wg = exp(-abs(dot(n, tpos(gcu, q, dq) - P)) / (0.01 * d + 1.0e-3)) * pow(max(dot(n, oct_unpack(gq.y)), 0.0), 16.0);
             }
             sum = sum + select(ta[c * tp + q], tb[c * tp + q], in_b).xyz * wb * wg;
             ws = ws + wb * wg;

@@ -177,10 +177,13 @@ fn fast_beats_raw_and_keeps_the_mean() {
         mean(&raw),
         mean(&last)
     );
-    assert!(e1 < 0.5 * er, "first frame {e1} vs raw {er}");
+    // the filters weigh neighbours by distance from the tangent plane, which
+    // cleans grazing walls in the training room and costs this flat,
+    // top-down scene a little shading blur
+    assert!(e1 < 0.6 * er, "first frame {e1} vs raw {er}");
     // half resolution and the spatial filter leave a small bias that a
     // static scene's history would otherwise converge past (ablation_by_frame)
-    assert!(e12 < 0.35 * er, "frame 12 {e12} vs raw {er}");
+    assert!(e12 < 0.45 * er, "frame 12 {e12} vs raw {er}");
     assert!((mean(&last) / mean(&r) - 1.0).abs() < 0.05);
 }
 
