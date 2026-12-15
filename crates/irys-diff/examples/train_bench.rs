@@ -297,6 +297,8 @@ fn main() {
             let ch = chunk.min(2 * n);
             let mut sen = Sensor::new(&g, (w, h), ch);
             let (mut ti, mut td, mut tr, mut ts) = (vec![], vec![], vec![], vec![]);
+            let mut tsplit = (0.0f64, 0.0f64);
+            let mut depth_buf = vec![0f32; 2 * n * w * h];
             for s in 0..steps + 1 {
                 let t = 0.05 * s as f32;
                 let t0 = Instant::now();
@@ -305,7 +307,17 @@ fn main() {
                 let cams = cameras(&k, n, t);
                 let mut depth = 0usize;
                 for c in cams.chunks(ch) {
-                    depth += sen.render(c, aov::DIST).dist.unwrap().len();
+                    let ta = Instant::now();
+                    sen.trace(c, aov::DIST);
+                    ctx.device.poll(irys_gpu::wgpu::PollType::wait_indefinitely()).unwrap();
+                    let tb = Instant::now();
+                    let o = &mut depth_buf[depth..depth + c.len() * w * h];
+                    sen.read_dist_into(o);
+                    depth += o.len();
+                    if s > 0 {
+                        tsplit.0 += (tb - ta).as_secs_f64();
+                        tsplit.1 += tb.elapsed().as_secs_f64();
+                    }
                 }
                 let t2 = Instant::now();
                 let mut px = 0usize;
@@ -337,6 +349,12 @@ fn main() {
                 1e3 * step,
                 n as f64 / step,
                 2.0 * n as f64 * (w * h) as f64 * spp as f64 / median(tr.clone()) / 1e6,
+            );
+            println!(
+                "|   depth split | trace {:.2} ms/step | readback {:.2} ms/step | {:.0} M rays/s traced |",
+                1e3 * tsplit.0 / steps as f64,
+                1e3 * tsplit.1 / steps as f64,
+                2.0 * n as f64 * (w * h) as f64 / (tsplit.0 / steps as f64) / 1e6
             );
             if quality > 0 && rgb > 0 {
                 // env 0's left eye: the fast frame against a converged one

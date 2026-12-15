@@ -157,6 +157,7 @@ pub struct Sensor {
     cap: usize,
     miss_sigma: f32,
     last: (usize, u32),
+    staging: std::sync::Mutex<Option<wgpu::Buffer>>,
 }
 
 const OUT_BYTES: [u64; 6] = [4, 4, 4, 4, 4, 16];
@@ -255,7 +256,7 @@ impl Sensor {
         if let Some(e) = pollster::block_on(scope.pop()) {
             panic!("look sensor: {e}");
         }
-        Self { ctx, pipe, group, params, cams, out, sigma_in, _scene_p: scene_p, size, max: max_cameras, cap: sh.cap, miss_sigma: 0.0, last: (0, 0) }
+        Self { ctx, pipe, group, params, cams, out, sigma_in, _scene_p: scene_p, size, max: max_cameras, cap: sh.cap, miss_sigma: 0.0, last: (0, 0), staging: std::sync::Mutex::new(None) }
     }
 
     /// The belief's σ per instance slot, the splat layer's, and a miss's;
@@ -317,18 +318,33 @@ impl Sensor {
             return a;
         }
         let dev = &self.ctx.device;
-        let staging = dev.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("look sensor readback"),
-            size: off,
-            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
+        // One staging buffer kept across reads (grown on demand), decoded
+        // straight from the mapped range: a fresh buffer and two host copies
+        // per read held the training batch's readback to 0.7 GB/s.
+        let mut keep = self.staging.lock().unwrap();
+        if keep.as_ref().is_none_or(|b| b.size() < off) {
+            *keep = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("look sensor readback"),
+                size: off,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let staging = keep.as_ref().unwrap();
         let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         for &(k, o, len) in &spans {
-            enc.copy_buffer_to_buffer(&self.out[k], 0, &staging, o, len);
+            enc.copy_buffer_to_buffer(&self.out[k], 0, staging, o, len);
         }
         self.ctx.queue.submit([enc.finish()]);
-        let bytes = map_read(self.ctx, &staging);
+        let slice = staging.slice(..off);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        dev.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
+        rx.recv().expect("map callback").expect("map failed");
+        let mapped = slice.get_mapped_range().expect("mapped");
+        let bytes: &[u8] = &mapped;
         for &(k, o, len) in &spans {
             let b = &bytes[o as usize..(o + len) as usize];
             match k {
@@ -340,7 +356,45 @@ impl Sensor {
                 _ => a.rgb = Some(bytemuck::cast_slice(b).to_vec()),
             }
         }
+        drop(mapped);
+        staging.unmap();
         a
+    }
+
+    /// Read the last trace's depth ([`aov::DIST`]) into `out` (camera-major,
+    /// `w · h` per camera): the training batch's path, no allocation — the
+    /// caller keeps `out` across steps, so the copy out of the mapped range
+    /// does not page-fault a fresh vector every call.
+    pub fn read_dist_into(&self, out: &mut [f32]) {
+        let (n, traced) = self.last;
+        assert!(traced & aov::DIST != 0, "depth was not traced");
+        let bytes = (self.size.0 * self.size.1 * n) as u64 * 4;
+        assert_eq!(out.len() as u64 * 4, bytes, "out is not cameras × pixels");
+        let dev = &self.ctx.device;
+        let mut keep = self.staging.lock().unwrap();
+        if keep.as_ref().is_none_or(|b| b.size() < bytes) {
+            *keep = Some(dev.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("look sensor readback"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }
+        let staging = keep.as_ref().unwrap();
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        enc.copy_buffer_to_buffer(&self.out[0], 0, staging, 0, bytes);
+        self.ctx.queue.submit([enc.finish()]);
+        let slice = staging.slice(..bytes);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        dev.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
+        rx.recv().expect("map callback").expect("map failed");
+        let mapped = slice.get_mapped_range().expect("mapped");
+        out.copy_from_slice(bytemuck::cast_slice(&mapped));
+        drop(mapped);
+        staging.unmap();
     }
 
     /// [`Sensor::trace`] then [`Sensor::read`].

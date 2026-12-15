@@ -47,12 +47,20 @@ impl GpuLook {
         if instances.len() > s.cap {
             return Err(InstanceError::Capacity { asked: instances.len(), cap: s.cap });
         }
+        // Meshes some emitting placement uses (once, not per placement: the
+        // scan per placement made 123 k placements take 7.6 s).
+        let mut emitting = vec![false; s.blas.len()];
+        for (&e, o) in s.emit_base.iter().zip(&s.instances) {
+            if e != u32::MAX {
+                emitting[o.mesh] = true;
+            }
+        }
         for (k, i) in instances.iter().enumerate() {
             if i.mesh >= s.blas.len() {
                 return Err(InstanceError::Mesh(i.mesh));
             }
             let was = s.emit_base.get(k).copied().unwrap_or(u32::MAX) != u32::MAX;
-            let emits_now = s.emit_base.iter().zip(&s.instances).any(|(&e, o)| e != u32::MAX && o.mesh == i.mesh);
+            let emits_now = emitting[i.mesh];
             if was || emits_now {
                 let same = s.instances.get(k).is_some_and(|o| o.mesh == i.mesh && o.xf == i.xf && o.mask == i.mask);
                 if !same {

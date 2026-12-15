@@ -3775,3 +3775,82 @@ through Metal. What is known:
 Until it is, `GpuLook` compiles `trace` on first use (`OnceLock`), so the
 sensor kernel and `set_instances` — the depth half of the bench — run on
 NVIDIA, and nothing that only needs depth pays for the path tracer.
+
+### Levers landed (depth path), before → after
+
+160 × 120, 4096 envs, stereo depth to the host, mew's shared 3090, ms per
+step (medians; two runs after the change, because the GPU and host are
+shared and the spread is wide):
+
+| | `set_instances` | depth trace | depth readback | step | env-frames/s |
+|---|---|---|---|---|---|
+| baseline | 7 630 | ≈ 75 | ≈ 1 090 | 8 716 | 470 |
+| + O(N) emitter check | 41.5 | 75 | 920 | 1 118 | 3 665 |
+| + kept staging, decode from the map | 38.7 | 70 | 355 | 456 | 8 988 |
+| + caller-owned output (`read_dist_into`), chunk 512 | 39–49 | 63–77 | 133–199 | 217–332 | **12 349–18 851** |
+
+**T1 met** (≥ 10 000) in both runs. 512 envs: 12.4–14.3 k env-frames/s.
+
+1. **`set_instances` was O(N²).** Each placement scanned every placement
+   for emitters sharing its mesh; 122 880 placements took 7.6 s. The
+   emitting meshes are now found once per call. Same refusals, same TLAS
+   (`tests/train.rs`: a 24-env scene moved by `set_instances` gives
+   AOVs identical to one built from scratch; a moved light is refused).
+2. **Readback, not tracing, was the depth pass.** The sensor traces 2.0–4.1
+   G primary rays/s here; 8192 cameras × 19 200 pixels is 63–77 ms. The
+   readback of 629 MB took 0.9–1.1 s: a staging buffer created per read and
+   two host copies (`to_vec` of the map, then a cast `to_vec`) at ~2 GB/s.
+   `Sensor::read` keeps one staging buffer and decodes from the mapped
+   range; `Sensor::read_dist_into(&mut [f32])` writes depth into a slice
+   the caller keeps (no fresh 37 MB vector page-faulted per chunk).
+   Bit-identical to `read` (`tests/train.rs`).
+
+Readback is still two thirds of the step (≈ 3–5 GB/s). The next levers,
+not taken: f16 depth (half the bytes; needs a quality statement in
+metres), double-buffered chunks (overlap one chunk's map with the next
+trace), and leaving depth on the device for a consumer on the same GPU
+(`Sensor::buffer` exists; a wgpu → CUDA handoff for torch does not).
+
+### Not done, and why
+
+- **RGB (T2).** `GpuLook::render_cameras` (`look::train`) is written: one
+  dispatch over camera × pixel (up to 4 M threads, cameras from binding
+  63, a batch accumulator), instead of `render_batch`'s one 300-workgroup
+  dispatch per camera at 160 × 120. naga validates the module; it has
+  **not run**, because the trace pipeline it needs does not build on
+  NVIDIA, and this session runs no builds on the Mac. It needs a Metal run
+  of `train_bench --batched 1` against `--batched 0` (and an identity
+  test against `render_batch`) before it counts. The other RGB levers
+  (raster/primary + low-spp + denoiser, splats for the room, f16 and
+  fewer wavelengths, cached static lighting) were not started.
+- **Light sampling across replicated envs.** Each env's ceiling light is in
+  the one emitter table, so NEE in env 0 picks env 4095's light unless the
+  light tree's distance bound suppresses it. The bench prints relMSE for
+  env 0 at N envs against 1024 spp for exactly this; unmeasured until RGB
+  runs.
+- **Gradients.** The depth path and `render_cameras` are forward only.
+  `GpuPrb` (path replay, visibility gradients) is untouched and still the
+  differentiable renderer; kosm-formal's ask — one forward/replay over B
+  (placement, camera) sets — is the batched-gradient piece and is not
+  started. Nothing here removes or slows a gradient path.
+
+### The batched API (proposed to irys-eyes and kosm-formal through the coordinator; not yet confirmed)
+
+```rust
+// one scene: N envs = N placements in one TLAS; statics (and every emitter) first
+let mut g = GpuLook::new(ctx, &scene)?;
+let mut sen = Sensor::new(&g, (w, h), cams_per_chunk);
+let mut depth = vec![0f32; cams.len() * w * h];          // kept across steps
+loop {
+    g.set_instances(&placements)?;                       // robots moved; O(N)
+    for (c, out) in cams.chunks(k).zip(depth.chunks_mut(k * w * h)) {
+        sen.trace(c, aov::DIST);                          // camera-major; env e = cams[2e], cams[2e + 1]
+        sen.read_dist_into(out);
+    }
+    // RGB, once it runs on the target GPU:
+    // let rgb = g.render_cameras(&cams, &Opts { spp, max_bounces, ..Opts::default() });
+}
+```
+
+Other AOVs (`INST`, `NORMAL`, `MAT`, `SIGMA`) come from `Sensor::read`.
+Cameras are `Pinhole::at(rot, pos).camera()` (OpenCV). Gradients: `GpuPrb`.
