@@ -273,6 +273,8 @@ fn main() {
     let fast_on: u32 = a.num("fast", 0);
     // scene.wgsl's PF_* switches, for profiling the trace (0: normal)
     let prof_bits: u32 = a.num("prof", 0);
+    // fast RGB read back as sRGB RGBA8 (the training loop's observation)
+    let rgba8 = a.num::<u32>("rgba8", 0) > 0;
     // --rgb 0: the depth pass only (the path tracer's pipeline is never built)
     let rgb: u32 = a.num("rgb", 1);
     let ctx = irys_diff::gpu::context().expect("gpu");
@@ -305,20 +307,26 @@ fn main() {
             };
             let o = Opts { spp, max_bounces: bounces, regen: spp.min(16), prof: prof_bits, ..Opts::default() };
             let ch = chunk.min(2 * n);
-            let mut sen = Sensor::new(&g, (w, h), ch);
+            // with --rgba8 the fast pass's own G-buffer gives the depth
+            let packed = rgba8 && fast_on > 0 && rgb > 0;
+            let mut sen = Sensor::new(&g, (w, h), if packed { 1 } else { ch });
             let fo = FastOpts { trace: o, ..FastOpts::default() };
             let mut fast_rgb = (fast_on > 0 && rgb > 0).then(|| FastRgb::new(&g, 2 * n, fo));
             let (mut ti, mut td, mut tr, mut ts) = (vec![], vec![], vec![], vec![]);
             let mut tsplit = (0.0f64, 0.0f64);
             let mut depth_buf = vec![0f32; 2 * n * w * h];
+            let mut buf8 = vec![0u8; if rgba8 { 2 * n * w * h * 4 } else { 0 }];
             for s in 0..steps + 1 {
                 let t = 0.05 * s as f32;
+                if s == 1 && let Some(f) = fast_rgb.as_mut() {
+                    f.timing = [0.0; 3];
+                }
                 let t0 = Instant::now();
                 g.set_instances(&placements(n, t)).unwrap();
                 let t1 = Instant::now();
                 let cams = cameras(&k, n, t);
                 let mut depth = 0usize;
-                for c in cams.chunks(ch) {
+                for c in cams.chunks(ch).filter(|_| !packed) {
                     let ta = Instant::now();
                     sen.trace(c, aov::DIST);
                     ctx.device.poll(irys_gpu::wgpu::PollType::wait_indefinitely()).unwrap();
@@ -336,7 +344,14 @@ fn main() {
                 if rgb == 0 {
                     px = 2 * n * w * h * 3;
                 } else if let Some(f) = fast_rgb.as_mut() {
-                    px += f.render(&g, &cams).len();
+                    if rgba8 {
+                        // depth comes back with the colour: no depth pass
+                        f.render_rgba8(&g, &cams, &mut buf8, &mut depth_buf);
+                        px += buf8.len() / 4 * 3;
+                        depth = depth_buf.len();
+                    } else {
+                        px += f.render(&g, &cams).len();
+                    }
                 } else if batched == 0 {
                     for c in cams.chunks(4096) {
                         px += g.render_batch(c, &o, false).iter().map(|f| f.rgb.len()).sum::<usize>();
@@ -353,6 +368,10 @@ fn main() {
                     tr.push((t3 - t2).as_secs_f64());
                     ts.push((t3 - t0).as_secs_f64());
                 }
+            }
+            if let Some(f) = &fast_rgb {
+                let k = 1e3 / steps.max(1) as f64;
+                println!("|   fast phases ms/step: record+submit {:.1}, device+map {:.1}, host copy {:.1} | chunk {} |", f.timing[0] * k, f.timing[1] * k, f.timing[2] * k, f.chunk_len());
             }
             let step = median(ts.clone());
             if let Some(dir) = a.0.get("video") {

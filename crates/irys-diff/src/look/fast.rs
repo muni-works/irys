@@ -85,8 +85,11 @@ pub struct FastRgb {
     size: (u32, u32),
     tsize: (u32, u32),
     sensor: Sensor,
+    /// Seconds spent so far: recording and submitting, waiting for the
+    /// device and mapping the result, copying it out on the host.
+    pub timing: [f64; 3],
     layout: wgpu::BindGroupLayout,
-    pipes: [wgpu::ComputePipeline; 4],
+    pipes: [wgpu::ComputePipeline; 5],
     params: wgpu::Buffer,
     albedo: wgpu::Buffer,
     cams: [wgpu::Buffer; 2],
@@ -96,6 +99,8 @@ pub struct FastRgb {
     out: wgpu::Buffer,
     read: wgpu::Buffer,
     expo: wgpu::Buffer,
+    packed: wgpu::Buffer,
+    read8: wgpu::Buffer,
     frame: u64,
 }
 
@@ -116,7 +121,7 @@ impl FastRgb {
         let ro = |b: u32| matches!(b, 1..=8 | 10);
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("look fast"),
-            entries: &(0..16u32)
+            entries: &(0..17u32)
                 .map(|b| wgpu::BindGroupLayoutEntry {
                     binding: b,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -134,7 +139,7 @@ impl FastRgb {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipes = ["resolve", "atrous", "upsample", "exposure"].map(|e| {
+        let pipes = ["resolve", "atrous", "upsample", "exposure", "pack8"].map(|e| {
             dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
                 label: Some("look fast"),
                 layout: Some(&pl),
@@ -158,6 +163,7 @@ impl FastRgb {
             size,
             tsize,
             sensor,
+            timing: [0.0; 3],
             layout,
             pipes,
             params: mk("look fast params", SLOT * SLOTS, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
@@ -169,6 +175,8 @@ impl FastRgb {
             out: mk("look fast out", chunk as u64 * fp * 16, st),
             read: mk("look fast readback", chunk as u64 * fp * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             expo: mk("look fast exposure", nn * 4, st),
+            packed: mk("look fast rgba8", nn * fp * 8, st),
+            read8: mk("look fast rgba8 readback", nn * fp * 8, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
             frame: 0,
         }
     }
@@ -176,6 +184,11 @@ impl FastRgb {
     /// Forget every camera's history (the next frame starts fresh).
     pub fn reset(&mut self) {
         self.frame = 0;
+    }
+
+    /// Cameras per device pass.
+    pub fn chunk_len(&self) -> usize {
+        self.chunk
     }
 
     /// The sensor whose G-buffer the last chunk used (DIST, INST, MAT,
@@ -187,6 +200,23 @@ impl FastRgb {
     /// One frame of all `n` cameras: linear Rec.709 (scaled by the
     /// adaptation, if on), camera-major, `w · h · 3` per camera.
     pub fn render(&mut self, look: &GpuLook, cams: &[Camera]) -> Vec<f32> {
+        self.run(look, cams, None)
+    }
+
+    /// [`render`](Self::render) as a training loop takes an observation:
+    /// sRGB RGBA8 (alpha 255) into `out` (`4 × cameras × pixels` bytes) and
+    /// the G-buffer's distance (as [`Sensor::read_dist_into`], `aov::DIST`)
+    /// into `dist` (`cameras × pixels`), both camera-major. Every chunk is
+    /// packed on the device and both are read back in one map, no separate
+    /// depth pass and a quarter of the f32 colour bytes.
+    pub fn render_rgba8(&mut self, look: &GpuLook, cams: &[Camera], out: &mut [u8], dist: &mut [f32]) {
+        let fp = (self.size.0 * self.size.1) as usize;
+        assert_eq!(out.len(), cams.len() * fp * 4, "RGBA8 per pixel");
+        assert_eq!(dist.len(), cams.len() * fp, "one distance per pixel");
+        let _ = self.run(look, cams, Some((out, dist)));
+    }
+
+    fn run(&mut self, look: &GpuLook, cams: &[Camera], mut out8: Option<(&mut [u8], &mut [f32])>) -> Vec<f32> {
         assert_eq!(cams.len(), self.n, "FastRgb renders the cameras it was built for");
         let ctx = look.ctx();
         let (dev, q) = (&ctx.device, &ctx.queue);
@@ -209,7 +239,8 @@ impl FastRgb {
         if self.frame > 0 {
             flags |= FL_HISTORY;
         }
-        let mut rgb = Vec::with_capacity(self.n * fp * 3);
+        let mut rgb = Vec::with_capacity(if out8.is_some() { 0 } else { self.n * fp * 3 });
+        let mut t = std::time::Instant::now();
         for (ci, chunk) in cams.chunks(self.chunk).enumerate() {
             let first = ci * self.chunk;
             let m = chunk.len();
@@ -237,6 +268,7 @@ impl FastRgb {
                 (13, &self.tmp[1]),
                 (14, &self.out),
                 (15, &self.expo),
+                (16, &self.packed),
             ];
             let mut ents: Vec<wgpu::BindGroupEntry> = entries.iter().map(|&(b, x)| wgpu::BindGroupEntry { binding: b, resource: x.as_entire_binding() }).collect();
             ents.push(wgpu::BindGroupEntry {
@@ -255,7 +287,7 @@ impl FastRgb {
                 let p = FastParams {
                     size: [self.size.0, self.size.1, self.tsize.0, self.tsize.1],
                     info: [m as u32, first as u32, step, fl],
-                    par: [self.o.alpha_min, key, follow, 0.0],
+                    par: [self.o.alpha_min, key, follow, self.n as f32],
                 };
                 q.write_buffer(&self.params, slot * SLOT, bytemuck::bytes_of(&p));
                 let mut cp = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -277,11 +309,46 @@ impl FastRgb {
             if self.o.exposure.is_some() {
                 pass(&mut enc, 3, 0, flags, m as u32);
             }
+            if let Some((out8, dist)) = out8.as_mut() {
+                pass(&mut enc, 4, 0, flags, (m * fp).div_ceil(64) as u32);
+                q.submit([enc.finish()]);
+                self.timing[0] += t.elapsed().as_secs_f64();
+                t = std::time::Instant::now();
+                if first + m == self.n {
+                    let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("look fast read8") });
+                    let bytes = (self.n * fp * 8) as u64;
+                    enc.copy_buffer_to_buffer(&self.packed, 0, &self.read8, 0, bytes);
+                    q.submit([enc.finish()]);
+                    let slice = self.read8.slice(..bytes);
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    slice.map_async(wgpu::MapMode::Read, move |r| {
+                        let _ = tx.send(r);
+                    });
+                    dev.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
+                    rx.recv().expect("map callback").expect("map failed");
+                    self.timing[1] += t.elapsed().as_secs_f64();
+                    t = std::time::Instant::now();
+                    let mapped = slice.get_mapped_range().expect("mapped");
+                    let (c, d) = mapped.split_at(self.n * fp * 4);
+                    out8.copy_from_slice(c);
+                    bytemuck::cast_slice_mut::<f32, u8>(dist).copy_from_slice(d);
+                    drop(mapped);
+                    self.read8.unmap();
+                    self.timing[2] += t.elapsed().as_secs_f64();
+                }
+                continue;
+            }
             enc.copy_buffer_to_buffer(&self.out, 0, &self.read, 0, (m * fp * 16) as u64);
             q.submit([enc.finish()]);
+            self.timing[0] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
             let bytes = map_read_part(ctx, &self.read, (m * fp * 16) as u64);
+            self.timing[1] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
             let px: &[f32] = bytemuck::cast_slice(&bytes);
             rgb.extend(px.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]));
+            self.timing[2] += t.elapsed().as_secs_f64();
+            t = std::time::Instant::now();
         }
         self.frame += 1;
         rgb

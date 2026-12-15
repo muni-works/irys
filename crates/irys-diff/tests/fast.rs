@@ -232,3 +232,26 @@ fn ablation_by_frame() {
         println!("{name:10} frame 1 {:.4} frame 4 {:.4} frame 12 {:.4}", e[0], e[3], e[11]);
     }
 }
+
+#[test]
+fn rgba8_is_render_encoded_with_the_sensors_distance() {
+    use irys_diff::look::sensor::{Sensor, aov};
+    let Some(ctx) = gpu() else { return };
+    let g = GpuLook::new(ctx, &scene(3)).unwrap();
+    let c = cams(3);
+    let o = FastOpts { exposure: None, ..FastOpts::default() };
+    let f32s = FastRgb::new(&g, c.len(), o).render(&g, &c);
+    let (w, h) = g.size();
+    let mut rgba = vec![0u8; c.len() * w * h * 4];
+    let mut dist = vec![0f32; c.len() * w * h];
+    FastRgb::new(&g, c.len(), o).render_rgba8(&g, &c, &mut rgba, &mut dist);
+    let enc = |x: f32| {
+        let x = x.clamp(0.0, 1.0);
+        255.0 * if x <= 0.0031308 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 }
+    };
+    let worst = f32s.chunks(3).zip(rgba.chunks(4)).flat_map(|(a, b)| (0..3).map(move |k| (enc(a[k]) - b[k] as f32).abs()).chain([(255.0 - b[3] as f32).abs()])).fold(0.0f32, f32::max);
+    println!("rgba8 vs sRGB(render): worst {worst:.2} LSB");
+    assert!(worst <= 1.0, "{worst}");
+    let d = Sensor::new(&g, (w, h), c.len()).render(&c, aov::DIST).dist.unwrap();
+    assert_eq!(d, dist, "the distance is the sensor's");
+}

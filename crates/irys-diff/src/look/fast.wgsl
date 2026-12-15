@@ -38,6 +38,7 @@ const MISS_MAT: u32 = 0xffffffffu;
 @group(0) @binding(13) var<storage, read_write> tb: array<vec4<f32>>;
 @group(0) @binding(14) var<storage, read_write> outp: array<vec4<f32>>; // chunk, full res
 @group(0) @binding(15) var<storage, read_write> expo: array<f32>;     // global: smoothed mean log luminance
+@group(0) @binding(16) var<storage, read_write> packed: array<u32>;   // global, full res: sRGB RGBA8, then distance (f32 bits)
 
 fn oct_unpack(v: u32) -> vec3<f32> {
     let e = unpack2x16snorm(v);
@@ -369,4 +370,25 @@ fn exposure(@builtin(workgroup_id) wid: vec3<u32>, @builtin(local_invocation_ind
         let o = c * fp + p;
         outp[o] = vec4<f32>(outp[o].xyz * k, 1.0);
     }
+}
+
+fn srgb_enc(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, 12.92 * x, x <= 0.0031308);
+}
+
+// The observation as a training loop takes it: sRGB, 8 bits a channel,
+// alpha 255, and the distance, at the camera's global place (one readback
+// for every chunk).
+@compute @workgroup_size(64)
+fn pack8(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let fp = F.size.x * F.size.y;
+    let i = gid.x + gid.y * nwg.x * 64u;
+    if (i >= F.info.x * fp) { return; }
+    let c = outp[i].xyz;
+    let g = F.info.y * fp + i;
+    packed[g] = pack4x8unorm(vec4<f32>(srgb_enc(c.x), srgb_enc(c.y), srgb_enc(c.z), 1.0));
+    // the sensor's distance, the depth observation, after every camera's
+    // colour (par.w: the cameras in all chunks)
+    packed[u32(F.par.w) * fp + g] = bitcast<u32>(gdist[i]);
 }
