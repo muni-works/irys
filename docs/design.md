@@ -3956,6 +3956,28 @@ Still visible: dark dots where a pixel's history keeps rejecting (box faces,
 the 1-spp periphery). T2 (10k env-frames/s RGB) is still not met: shading
 throughput, not noise, is now the limit.
 
+### Fast RGB, round 2: dark dots and bounces
+
+- **Dark dots** were pixels black a few frames running: temporal variance
+  0, so the luminance stop refused every neighbour. Where a pixel sits far
+  below its neighbourhood the spatial spread now stands in.
+- **Grazing walls** stayed noisy because a relative depth test rejects
+  neighbours (and history) on any surface seen edge-on. À-trous,
+  upsample and reprojection now weigh by distance from the tangent plane.
+  Cost: on the flat top-down test scene, frame-12 relMSE 0.0025 → 0.0037
+  (test bounds loosened to match, with the reason).
+- **Bounces** (512 envs, 3090 shared, `--fast 1 --spp 2`):
+
+| bounces | env-frames/s | relMSE vs 7-bounce ref | of it, bounce bias |
+|---|---|---|---|
+| 2 | 1352 | 0.098 | 0.069 |
+| 3 | 955 | 0.047 | 0.023 |
+| 4 | 1097 | 0.028 | 0.007 |
+
+  Timings on the shared GPU are noisy (3 came out slower than 4); the cost
+  of 4 over 2 is roughly 20 %. `FastOpts::default` is now 4 bounces.
+  Clip: `irys-train/train-rgb-fast2.mp4` in the shared notes.
+
 ### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
 
 `vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront

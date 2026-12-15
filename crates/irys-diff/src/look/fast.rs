@@ -51,7 +51,7 @@ pub struct FastOpts {
 impl Default for FastOpts {
     fn default() -> Self {
         Self {
-            trace: Opts { spp: 2, max_bounces: 2, regen: 2, ..Opts::default() },
+            trace: Opts { spp: 2, max_bounces: 4, regen: 2, ..Opts::default() },
             half: true,
             fovea: Some((1, 0.6)),
             temporal: true,
