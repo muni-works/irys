@@ -3978,6 +3978,42 @@ throughput, not noise, is now the limit.
   of 4 over 2 is roughly 20 %. `FastOpts::default` is now 4 bounces.
   Clip: `irys-train/train-rgb-fast2.mp4` in the shared notes.
 
+### The pose gradient's interior term on the device, batched (`gpu::pose`)
+
+`interior::walk`, ported step for step to WGSL in forward mode
+(`gpu/interior.wgsl`). A dual is (value, one tangent), so each thread is
+one (item, path, parameter) and re-traces its path once per parameter.
+B items run in one dispatch. Each item is traced through **its own
+top-level tree** over the shared bottom-level trees, in its own frame.
+There are no world offsets, so an item cannot see its neighbours under an
+open sky, and it rounds exactly as it does alone. `∂ℒ/∂image` is uploaded
+per pixel, and the lane weights are computed on the device (`lane_rgb`).
+
+API: `interior_batch(&mut GpuInterior, scene, &[vis::BatchItem], θ, seed)`.
+It sits beside `vis::boundary_batch`, so `pose_vjp_batch` is the sum of
+those two. Item b is drawn at `item_seed(seed, b)`, the seed
+`boundary_batch` uses. `push`/`run` take any `Tangents`, rig or camera.
+
+It handles what the CPU term handles: environment light only, triangles
+with flat normals, SplitMix64 draws, no roulette, ReSTIR or guiding.
+`new` asserts these.
+
+Checks (`tests/pose_gpu.rs`, Metal and RTX 3090):
+- Each item against the CPU f64 `interior::interior` from the same paths:
+  rel 1e-7 to 5e-6 on the rig (4 items) and on the 7 camera parameters.
+- An item in a batch of 5 is bit-identical to the same item run alone.
+
+Timing (48 × 36, 4 spp, depth 2, 3-parameter arm, per item):
+
+| | B 1 | B 8 | B 64 |
+|---|---|---|---|
+| RTX 3090 (mew, shared) | 0.43 ms | 0.11 ms | **0.05 ms** |
+| mew CPU (`interior::interior`) | 10.9 ms | 15.4 ms | 17.1 ms |
+| M-series GPU | 0.62 ms | 0.20 ms | 0.07 ms |
+| M-series CPU | 1.6 ms | 1.5 ms | 1.6 ms |
+
+That is about 340× the mew CPU at B 64. Host staging is microseconds.
+
 ### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
 
 `vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront
