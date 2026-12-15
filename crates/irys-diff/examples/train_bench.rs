@@ -274,6 +274,9 @@ fn main() {
     // --rgb 0: the depth pass only (the path tracer's pipeline is never built)
     let rgb: u32 = a.num("rgb", 1);
     let ctx = irys_diff::gpu::context().expect("gpu");
+    // a device error (out of memory, validation) ends the run: wgpu only logs
+    // them, and the timings that follow would time work that never ran
+    ctx.device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("device error: {e}")));
     let host = std::env::var("HOSTNAME").or_else(|_| std::fs::read_to_string("/etc/hostname")).unwrap_or_default();
     println!("# train_bench on {}: {:?}, {} spp, {} bounces, batched {batched}", host.trim(), { let i = ctx.device.adapter_info(); format!("{} {:?}", i.name, i.backend) }, spp, bounces);
     println!("env-frame = stereo depth (2 × w × h f32){}, read to the host", if rgb == 0 { "" } else { " + stereo RGB (2 × w × h × 3 f32)" });

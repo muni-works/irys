@@ -19,6 +19,7 @@ use irys_diff::look::scene_gpu::{GpuLook, Opts};
 
 fn gpu() -> Option<&'static irys_gpu::GpuContext> {
     let c = irys_diff::gpu::context().ok()?;
+    c.device.on_uncaptured_error(std::sync::Arc::new(|e| panic!("device error: {e}")));
     c.device.features().contains(irys_gpu::wgpu::Features::EXPERIMENTAL_RAY_QUERY).then_some(c)
 }
 
