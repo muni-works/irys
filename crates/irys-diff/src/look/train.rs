@@ -29,7 +29,7 @@ const MAX_THREADS: usize = 65535 * 64;
 /// The batch's own buffers and bind group, grown on demand.
 pub struct BatchBufs {
     cams: wgpu::Buffer,
-    accum: wgpu::Buffer,
+    pub(super) accum: wgpu::Buffer,
     out: wgpu::Buffer,
     group: wgpu::BindGroup,
     cap: usize,
@@ -41,7 +41,7 @@ impl GpuLook {
         (BATCH_BYTES / (self.pixels() as u64 * 16)).max(1) as usize
     }
 
-    fn batch_bufs(&self, n: usize) -> std::sync::MutexGuard<'_, Option<BatchBufs>> {
+    pub(super) fn batch_bufs(&self, n: usize) -> std::sync::MutexGuard<'_, Option<BatchBufs>> {
         let mut g = self.batch.lock().unwrap();
         if g.as_ref().is_some_and(|b| b.cap >= n) {
             return g;
@@ -87,11 +87,30 @@ impl GpuLook {
 
     fn encode_cameras(&self, cams: &[Camera], o: &Opts, rgb: &mut Vec<f32>) {
         let (dev, queue) = (&self.ctx().device, &self.ctx().queue);
-        let n = cams.len();
-        let ppc = self.pixels();
-        let total = n * ppc;
-        let guard = self.batch_bufs(n);
+        let total = cams.len() * self.pixels();
+        let guard = self.batch_bufs(cams.len());
         let b = guard.as_ref().unwrap();
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("look batch") });
+        let (w, h) = self.size();
+        self.encode_trace(&mut enc, b, cams, o, (w as u32, h as u32), None, false);
+        enc.copy_buffer_to_buffer(&b.accum, 0, &b.out, 0, total as u64 * 16);
+        queue.submit([enc.finish()]);
+        let bytes = map_read_range(self.ctx(), &b.out, total as u64 * 16);
+        let acc: &[f32] = bytemuck::cast_slice(&bytes);
+        let inv = 1.0 / o.spp.max(1) as f32;
+        rgb.extend(acc.as_chunks::<4>().0.iter().flat_map(|p| [p[0] * inv, p[1] * inv, p[2] * inv]));
+    }
+
+    /// Encode the batch's path tracing into `b.accum` (cleared first),
+    /// camera-major at `size` (the scene's or smaller: the cameras' field of
+    /// view is kept): rgb sums and, in w, samples taken. `fovea`: samples
+    /// outside the fovea capped at `.0`, radius `.1` in half-heights.
+    /// `direct_off`: leave out emission the camera sees directly.
+    pub(super) fn encode_trace(&self, enc: &mut wgpu::CommandEncoder, b: &BatchBufs, cams: &[Camera], o: &Opts, size: (u32, u32), fovea: Option<(u32, f32)>, direct_off: bool) {
+        let queue = &self.ctx().queue;
+        let n = cams.len();
+        assert!(n <= b.cap);
+        let total = n * (size.0 * size.1) as usize;
         let rows: Vec<[f32; 16]> = cams
             .iter()
             .map(|c| {
@@ -101,7 +120,6 @@ impl GpuLook {
             })
             .collect();
         queue.write_buffer(&b.cams, 0, bytemuck::cast_slice(&rows));
-        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("look batch") });
         enc.clear_buffer(&b.accum, 0, Some(total as u64 * 16));
         let k = o.regen.max(1);
         let o = &Opts { guide: 0.0, ..*o };
@@ -112,8 +130,20 @@ impl GpuLook {
                 let m = (total - first).min(MAX_THREADS);
                 assert!(slot < RING, "more dispatches than the ring holds");
                 let mut p = self.params_bytes(&cams[0], o, s, ns, first as u32);
+                // size.xy: the trace resolution
+                p[0..4].copy_from_slice(&size.0.to_le_bytes());
+                p[4..8].copy_from_slice(&size.1.to_le_bytes());
                 // flags.x: threads alive in this dispatch's index space
                 p[32..36].copy_from_slice(&(total as u32).to_le_bytes());
+                if direct_off {
+                    // prof.z: no directly seen emission (`fast`)
+                    p[264..268].copy_from_slice(&1u32.to_le_bytes());
+                }
+                if let Some((cap, radius)) = fovea {
+                    // prof.y, guide.y (scene.wgsl `trace`)
+                    p[260..264].copy_from_slice(&cap.max(1).to_le_bytes());
+                    p[292..296].copy_from_slice(&radius.to_le_bytes());
+                }
                 let at = (slot * self.slot_bytes()) as u64;
                 queue.write_buffer(self.params_buf(), at, &p);
                 let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
@@ -124,12 +154,6 @@ impl GpuLook {
                 slot += 1;
             }
         }
-        enc.copy_buffer_to_buffer(&b.accum, 0, &b.out, 0, total as u64 * 16);
-        queue.submit([enc.finish()]);
-        let bytes = map_read_range(self.ctx(), &b.out, total as u64 * 16);
-        let acc: &[f32] = bytemuck::cast_slice(&bytes);
-        let inv = 1.0 / o.spp.max(1) as f32;
-        rgb.extend(acc.as_chunks::<4>().0.iter().flat_map(|p| [p[0] * inv, p[1] * inv, p[2] * inv]));
     }
 }
 

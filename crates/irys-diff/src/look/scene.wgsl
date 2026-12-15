@@ -1767,6 +1767,18 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
         let ppc = P.size.x * P.size.y;
         let ci = select(0u, px / ppc, batched) * 4u;
         let lpx = select(px, px % ppc, batched);
+        // Foveation (`look::fast`): in a batch, prof.y > 0 caps the samples
+        // of pixels outside the fovea (radius guide.y, in half-heights from
+        // the centre) at prof.y, ramping to the frame's spp over 1–1.5 radii.
+        var lim = 0xffffffffu;
+        if (batched && P.prof.y > 0u) {
+            let hh = 0.5 * f32(P.size.y);
+            let dx = (f32(lpx % P.size.x) + 0.5 - 0.5 * f32(P.size.x)) / hh;
+            let dy = (f32(lpx / P.size.x) + 0.5 - hh) / hh;
+            let rf = P.guide.y;
+            let t = clamp((1.5 * rf - length(vec2<f32>(dx, dy))) / (0.5 * rf), 0.0, 1.0);
+            lim = P.prof.y + u32(round(f32(max(P.samp.y, P.prof.y) - P.prof.y) * t));
+        }
         let c_eye = select(P.eye, bcams[min(ci, arrayLength(&bcams) - 1u)], batched);
         let c_fwd = select(P.fwd.xyz, bcams[min(ci + 1u, arrayLength(&bcams) - 1u)].xyz, batched);
         let c_right = select(P.right.xyz, bcams[min(ci + 2u, arrayLength(&bcams) - 1u)].xyz, batched);
@@ -1814,7 +1826,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                         atomicAdd(&wg_spec[b], u32(clamp(r * SPEC_FIX + 0.5, 0.0, 1048576.0)));
                     }
                 }
-                if (sample >= nsamp) { break; }
+                if (sample >= nsamp || P.seed.z + sample >= lim) { break; }
                 // a new path
                 let si = P.seed.z + sample;
                 sample = sample + 1u;
@@ -1913,7 +1925,10 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                     for (var k = 0u; k < NW; k = k + 1u) {
                         var c = tp[k] * lifth(le, lam[k]) * wm / qbar(q);
                         if (clampv > 0.0 && bounce > 0u) { c = min(c, clampv); }
-                        rad[k] = rad[k] + c;
+                        // prof.z (`look::fast`): emitters the camera sees
+                        // directly are left out, the G-buffer pass puts them
+                        // back exactly and the filters never spread them
+                        if (P.prof.z == 0u || bounce > 0u) { rad[k] = rad[k] + c; }
                     }
                     if ((m.flags & F_LIGHT) == 0u) { alive = false; continue; }
                 }
@@ -2140,7 +2155,8 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
             ro = select(xo_dn, xo_up, above);
             rd = wi_w;
         }
-        accum[px] = accum[px] + vec4<f32>(acc, 0.0);
+        // w: samples taken (a batch's per-pixel count, for the fovea)
+        accum[px] = accum[px] + vec4<f32>(acc, select(0.0, f32(sample), batched));
     }
     if (pstats) {
         atomicAdd(&stats[3u], st_cand);

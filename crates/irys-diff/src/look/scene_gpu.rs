@@ -209,6 +209,9 @@ pub struct GpuLook {
     pub(super) layout: wgpu::BindGroupLayout,
     pub(super) bind_src: Vec<(u32, wgpu::Buffer)>,
     pub(super) batch: std::sync::Mutex<Option<super::train::BatchBufs>>,
+    /// Per material: base colour × weight, 0 (`fast`: the denoiser filters
+    /// irradiance, colour divided out); for an emitter its radiance, 1.
+    pub(super) albedo: Vec<[f32; 4]>,
     /// Placed emitter triangles (lights and emissive meshes), portal triangles.
     pub emitters: (usize, usize),
     /// Light-group shares: sun, world, emitters, portals.
@@ -887,6 +890,19 @@ impl GpuLook {
             shares,
             layout,
             bind_src,
+            albedo: scene
+                .materials
+                .iter()
+                .map(|m| {
+                    // an emitter: its emitted radiance, and 1 in w
+                    if m.light || m.emission.iter().any(|&x| x > 0.0) {
+                        let e = m.emission.map(|x| x as f32);
+                        return [e[0], e[1], e[2], 1.0];
+                    }
+                    let c = m.pbr.base_color.map(|x| (x * m.pbr.base_weight) as f32);
+                    [c[0], c[1], c[2], 0.0]
+                })
+                .collect(),
             batch: std::sync::Mutex::new(None),
         })
     }
