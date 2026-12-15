@@ -431,6 +431,55 @@ mod gpu_tier {
         );
     }
 
+    /// kosm's `vis::boundary` with its pair trace on the device (one
+    /// `GpuPrb` kept across seeds): the box's silhouette gradient against
+    /// the same central differences as the CPU test, and the time per
+    /// gradient on each tier.
+    #[test]
+    fn gpu_box_silhouette_matches_central_differences() {
+        let ctx = device!();
+        let (w, h) = (40, 30);
+        let phi = [0.15, 0.5, 0.2];
+        let rig = box_rig();
+        let g = Weighted::new(w, h);
+        let mut s = box_scene(w, h, 1);
+        rig.pose(&mut s, &phi);
+        let edges = Edges::new(&s);
+        let (n, seeds) = (8192usize, 24u64);
+        // the wavefront is sized by the point count: build it on a pass's points
+        let es0 = vis::EdgeSamples::new(&s, &edges, &rig, &phi, n, 100);
+        s.set_points(Some(es0.points().to_vec()));
+        let mut gp = GpuPrb::new(ctx, &s);
+        s.set_points(None);
+        let mut k = Kernels::new(2 * n * s.wavelengths, true);
+        let (mut runs, mut tg, mut tc) = (Vec::new(), 0.0, 0.0);
+        for sd in 0..seeds {
+            let t = std::time::Instant::now();
+            let (gg, _) = vis::boundary(&mut s, &edges, &rig, &phi, &g.0, n, 100 + sd, |s| {
+                gpu::widen(&gp.forward(s, &THETA, 100 + sd))
+            });
+            tg += t.elapsed().as_secs_f64();
+            if sd < 3 {
+                let t = std::time::Instant::now();
+                let _ = vis::boundary(&mut s, &edges, &rig, &phi, &g.0, n, 100 + sd, |s| prb::forward(s, &THETA, 100 + sd, &mut k).0);
+                tc += t.elapsed().as_secs_f64();
+            }
+            runs.push(gg);
+        }
+        let est = stats(&runs);
+        let cd = grid_central(&mut s, &rig, &phi, &g, 48, 0.05);
+        eprintln!(
+            "edge term per gradient ({n} samples): device {:.2} ms, cpu {:.2} ms",
+            1e3 * tg / seeds as f64,
+            1e3 * tc / 3.0
+        );
+        for j in 0..3 {
+            let z = (est.mean[j] - cd[j]) / est.stderr[j];
+            eprintln!("φ{j}: device edge {:+.4} ± {:.4}, central {:+.4}, z {z:+.2}", est.mean[j], est.stderr[j], cd[j]);
+            assert!((est.mean[j] - cd[j]).abs() < 4.0 * est.stderr[j] + 0.03 * cd[j].abs(), "φ{j}: z {z}");
+        }
+    }
+
     /// Moving instances and re-uploading the geometry is the same frame as
     /// building the wavefront at the new pose.
     #[test]

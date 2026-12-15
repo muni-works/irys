@@ -3854,3 +3854,23 @@ loop {
 
 Other AOVs (`INST`, `NORMAL`, `MAT`, `SIGMA`) come from `Sensor::read`.
 Cameras are `Pinhole::at(rot, pos).camera()` (OpenCV). Gradients: `GpuPrb`.
+
+### The NVIDIA kernel bug, narrowed (2026-12-15, later)
+
+`internal_error_panic` gives the raw result: `vkCreateComputePipelines` →
+`VK_ERROR_UNKNOWN`. naga's SPIR-V for `trace` (other entries removed) passes
+`spirv-val --target-env vulkan1.2`; with them, the only complaint is the
+`ArrayStride` on workgroup arrays (VUID-10684), and `trace` with every
+workgroup variable and atomic removed still fails. So the driver (580.196)
+fails on valid SPIR-V. Not fixed; open options are a newer driver, another
+NVIDIA box to confirm, or splitting the megakernel.
+
+### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
+
+`vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront
+kept across seeds) against central differences of the box's silhouette:
+φ0 +6.29 ± 0.11 vs +5.93 (z +3.4), φ1 +0.228 ± 0.030 vs +0.236, φ2 −7.727 ±
+0.031 vs −7.728, inside the CPU test's tolerance. 40 × 30, 8192 edge
+samples, mew: **10.4 ms per gradient on the device, 17.3 ms on the CPU**
+(the host's edge sampling is the rest). Batched forward/replay over B
+(placement, camera) sets and the device interior term are not started.
