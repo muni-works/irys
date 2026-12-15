@@ -341,6 +341,30 @@ fn main() {
                 }
             }
             let step = median(ts.clone());
+            if let Some(dir) = a.0.get("video") {
+                // the first 256 envs' left-eye depth, 16 × 16 tiles, one PGM per step
+                std::fs::create_dir_all(dir).unwrap();
+                let side = (n.min(256) as f64).sqrt() as usize;
+                for f in 0..a.num("frames", 120usize) {
+                    let t = 0.05 * f as f32;
+                    g.set_instances(&placements(n, t)).unwrap();
+                    let cams = cameras(&k, n, t);
+                    let left: Vec<Camera> = cams.iter().step_by(2).take(side * side).copied().collect();
+                    let d = sen.render(&left, aov::DIST).dist.unwrap();
+                    let (tw, th) = (side * w, side * h);
+                    let mut img = vec![0u8; tw * th];
+                    for (c, dc) in d.chunks(w * h).enumerate() {
+                        let (cx, cy) = ((c % side) * w, (c / side) * h);
+                        for (p, &z) in dc.iter().enumerate() {
+                            let v = if z.is_finite() { (255.0 * (1.0 - (z - 0.5) / 7.0)).clamp(0.0, 255.0) as u8 } else { 0 };
+                            img[(cy + p / w) * tw + cx + p % w] = v;
+                        }
+                    }
+                    let mut b = format!("P5\n{tw} {th}\n255\n").into_bytes();
+                    b.extend(img);
+                    std::fs::write(std::path::Path::new(dir).join(format!("{f:04}.pgm")), b).unwrap();
+                }
+            }
             println!(
                 "| {w}×{h} | {n} | {ni} | {:.2} | {:.2} | {:.2} | {:.2} | {:.0} | {:.0} |",
                 1e3 * median(ti),
