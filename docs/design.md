@@ -3731,7 +3731,7 @@ every number below carries that contention.
   160 × 120 with **4096 envs** (8192 cameras, 122 880 placements), stereo
   depth to the host, `set_instances` included. Quality floor: exact — depth
   bit-identical to the same cameras rendered by `Sensor` with a TLAS built
-  from scratch (M1's identity, kept by `tests/m1.rs`). A miss is < 10 000.
+  from scratch (`tests/train.rs`, which runs on mew; `tests/m1.rs` needs the path tracer). A miss is < 10 000.
 - **T2, RGB:** ≥ 10 000 env-frames/s at 160 × 120 with stereo RGB + depth,
   relMSE ≤ 0.1 against a 1024-spp, 7-bounce render of the same env. Not
   measurable on mew today (below); stated so it is not set after the fact.
