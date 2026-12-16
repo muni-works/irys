@@ -229,11 +229,23 @@ impl FastRgb {
         let _ = self.run(look, cams, true);
     }
 
-    /// The oldest frame [`begin_rgba8`](Self::begin_rgba8) submitted.
+    /// The oldest frame [`begin_rgba8`](Self::begin_rgba8) submitted,
+    /// copied into `out` and `dist`.
     pub fn end_rgba8(&mut self, look: &GpuLook, out: &mut [u8], dist: &mut [f32]) {
         let fp = (self.size.0 * self.size.1) as usize;
         assert_eq!(out.len(), self.n * fp * 4, "RGBA8 per pixel");
         assert_eq!(dist.len(), self.n * fp, "one distance per pixel");
+        self.end_rgba8_with(look, |c, d| {
+            out.copy_from_slice(c);
+            dist.copy_from_slice(d);
+        });
+    }
+
+    /// The oldest frame begun, lent in place: `f` reads the colour and the
+    /// distances straight out of the mapped readback (no host copy) and the
+    /// slot is unmapped when it returns.
+    pub fn end_rgba8_with<R>(&mut self, look: &GpuLook, f: impl FnOnce(&[u8], &[f32]) -> R) -> R {
+        let fp = (self.size.0 * self.size.1) as usize;
         let (slot, rx) = self.pending.pop_front().expect("no frame begun");
         let t = std::time::Instant::now();
         let dev = &look.ctx().device;
@@ -251,14 +263,14 @@ impl FastRgb {
         }
         self.timing[1] += t.elapsed().as_secs_f64();
         let t = std::time::Instant::now();
-        {
+        let r = {
             let mapped = self.read8[slot].slice(..).get_mapped_range().expect("mapped");
             let (c, d) = mapped.split_at(self.n * fp * 4);
-            out.copy_from_slice(c);
-            bytemuck::cast_slice_mut::<f32, u8>(dist).copy_from_slice(&d[..self.n * fp * 4]);
-        }
+            f(c, bytemuck::cast_slice(&d[..self.n * fp * 4]))
+        };
         self.read8[slot].unmap();
         self.timing[2] += t.elapsed().as_secs_f64();
+        r
     }
 
     fn run(&mut self, look: &GpuLook, cams: &[Camera], packed: bool) -> Vec<f32> {

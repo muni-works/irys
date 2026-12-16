@@ -346,9 +346,14 @@ fn main() {
                 if rgb == 0 {
                     px = 2 * n * w * h * 3;
                 } else if let Some(f) = fast_rgb.as_mut() {
-                    if rgba8_mode == 2 {
+                    if rgba8_mode >= 2 {
                         f.begin_rgba8(&g, &cams);
-                        if s > 0 {
+                        if s > 0 && rgba8_mode == 3 {
+                            // in place: the consumer reads the mapped frame
+                            // (a byte per 4 KB page here, touching all of it)
+                            let x = f.end_rgba8_with(&g, |c, d| c.iter().step_by(4096).map(|&b| b as u64).sum::<u64>() + d.iter().step_by(1024).map(|&x| x.to_bits() as u64).sum::<u64>());
+                            std::hint::black_box(x);
+                        } else if s > 0 {
                             f.end_rgba8(&g, &mut buf8, &mut depth_buf);
                         }
                         px += buf8.len() / 4 * 3;
@@ -378,7 +383,7 @@ fn main() {
                     ts.push((t3 - t0).as_secs_f64());
                 }
             }
-            if rgba8_mode == 2 && let Some(f) = fast_rgb.as_mut() {
+            if rgba8_mode >= 2 && let Some(f) = fast_rgb.as_mut() {
                 f.end_rgba8(&g, &mut buf8, &mut depth_buf);
             }
             if let Some(f) = &fast_rgb {
