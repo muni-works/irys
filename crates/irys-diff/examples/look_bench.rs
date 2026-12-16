@@ -90,8 +90,9 @@ fn main() {
     while spp <= max_spp {
         let mut best = f64::MAX;
         let mut img = Vec::new();
-        for r in 0..reps {
-            let f = g.render(&sc.camera, &Opts { spp, seed: seed_base + spp as u64 * 7919 + r as u64 * 0, ..base });
+        // the same seed every rep: reps time one render, best of
+        for _ in 0..reps {
+            let f = g.render(&sc.camera, &Opts { spp, seed: seed_base + spp as u64 * 7919, ..base });
             best = best.min(f.seconds);
             img = f.rgb;
         }
