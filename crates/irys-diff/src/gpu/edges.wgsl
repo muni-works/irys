@@ -512,3 +512,19 @@ fn edge_sample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workg
         smp_out[i * stride + 2u + j] = vn * total * lslot / (wreal * f32(ep.n));
     }
 }
+
+// Batched draws (`GpuEdges::sample_at`): this item's points as world rays
+// from its own camera (`params`), at point `ep._p1 + k` of the shared
+// point-ray frame (`gen`'s `points == 2`), as `vis::boundary_batch` builds
+// them on the host.
+@group(0) @binding(38) var<storage, read_write> rays_out: array<vec4<f32>>;
+
+@compute @workgroup_size(64)
+fn edge_rays(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let k = flat_e(gid, nwg);
+    if (k >= 2u * ep.n) { return; }
+    let q = pts_out[k];
+    let r = ep._p1 + k;
+    rays_out[2u * r] = vec4<f32>(params.eye.xyz, 0.0);
+    rays_out[2u * r + 1u] = vec4<f32>(params.fwd.xyz + params.right.xyz * q.x + params.up.xyz * q.y, 0.0);
+}

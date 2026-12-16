@@ -411,6 +411,16 @@ impl Tangents {
         t
     }
 
+    /// Placement `k`'s placements at `φ ± RIG_H` per parameter, if it moves.
+    pub(crate) fn shifted(&self, k: usize) -> Option<&[[Transform; 2]]> {
+        self.shifted[k].as_deref()
+    }
+
+    /// Placement `k`'s frame's angular velocity per parameter, if it moves.
+    pub(crate) fn omega(&self, k: usize) -> Option<&[[[f64; 3]; 3]]> {
+        self.omega[k].as_deref()
+    }
+
     /// A world point carried by placement `k`, from its object-space `p`.
     fn point(&self, scene: &Scene, k: usize, p: Point3) -> V3 {
         let x = scene.placements()[k].to_world.apply_point(&p).coords();

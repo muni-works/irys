@@ -3697,3 +3697,445 @@ by `PlyCloud`.
    1.5 M splats. The classroom stopped growing at ~1 M by step 15 000.
 5. Dense Adam: every splat's moments move every step (torch's behaviour),
    ≈ 1 M × 60 parameters per step on the device.
+
+## Training batch (2026-12-15)
+
+Goal: render RL observations inside training, not just films — thousands
+of envs sharing one scene, each with its own robot pose, every step.
+
+### The benchmark (`examples/train_bench`)
+
+N envs are N placements of one room in one TLAS, 40 m apart (M1's "M
+scenes"): per env a 6 × 6 × 3 m room (floor, ceiling, four walls, a 1.2 m
+ceiling emitter, three boxes: 10 placements) and a 20-link robot (boxes and
+spheres) that walks and swings its arms, its phase its own. A stereo head
+(6 cm baseline, ~90° horizontal) per env, panning slowly. A **step** is
+`set_instances` with every robot moved, the depth pass for every camera,
+the RGB pass (unless `--rgb 0`), and readback of all of it to the host,
+in steady state (median of 5 steps after one warm-up). An **env-frame** is
+one env's observation for one step: each eye's depth (f32, metres along the
+ray) and, with RGB on, each eye's linear RGB.
+
+```text
+cargo run --release -p irys-diff --features gpu,assets --example train_bench -- \
+    --envs 64,512,4096 --size 160x120 --rgb 0
+```
+
+### Pre-registered targets (before any lever)
+
+Hardware: mew's RTX 3090 (Vulkan, driver 580.196), **shared**: llama-server
+and others hold 22.5 of its 24 GB and the host's load average is 25–35, so
+every number below carries that contention.
+
+- **T1, depth (primary visibility):** ≥ **10 000 env-frames/s** at
+  160 × 120 with **4096 envs** (8192 cameras, 122 880 placements), stereo
+  depth to the host, `set_instances` included. Quality floor: exact — depth
+  bit-identical to the same cameras rendered by `Sensor` with a TLAS built
+  from scratch (`tests/train.rs`, which runs on mew; `tests/m1.rs` needs the path tracer). A miss is < 10 000.
+- **T2, RGB:** ≥ 10 000 env-frames/s at 160 × 120 with stereo RGB + depth,
+  relMSE ≤ 0.1 against a 1024-spp, 7-bounce render of the same env. Not
+  measurable on mew today (below); stated so it is not set after the fact.
+
+Baseline (this commit, `--rgb 0`, env-frames/s; ms are medians):
+
+| size | envs | placements | `set_instances` ms | depth ms | step ms | env-frames/s |
+|---|---|---|---|---|---|---|
+| 160×120 | 64 | 1 920 | 2.9 | 14.9 | 17.8 | 3 595 |
+| 160×120 | 512 | 15 360 | 100 | 110 | 209 | 2 447 |
+| 160×120 | 4096 | 122 880 | 7 630 | 1 162 | 8 716 | **470** |
+| 320×240 | 64 | 1 920 | 3.2 | 46.9 | 50.2 | 1 276 |
+| 320×240 | 512 | 15 360 | 153 | 514 | 677 | 756 |
+| 320×240 | 4096 | 122 880 | 9 173 | 4 955 | 14 719 | 278 |
+
+### The look kernel does not build on NVIDIA Vulkan (pre-existing)
+
+`GpuLook::new` lost the device on mew: `vkCreateComputePipelines` for the
+scene kernel's `trace` entry returns an error wgpu-hal maps to "Unexpected
+error variant (driver implementation is at fault)" after 5–15 s of
+compile, and every buffer made afterwards is invalid. Clean `main` fails
+the same way (`tests/look_scene.rs`: 7 of 7). The kernel had only ever run
+through Metal. What is known:
+
+- `probe`, `guide_build` and the sensor's `aov` (same module + sensor.wgsl)
+  build; `GpuPrb`'s wavefront kernels build and trace with hardware ray
+  queries (`irys-bench rtcheck`: hw and sw walks agree).
+- Not the ray queries as such: with `trace_ray`, `shadow` and
+  `splat_segment` all replaced by stubs that read storage (so the shading
+  stays live), it still fails. Bounds checks off
+  (`ShaderRuntimeChecks::unchecked`), `SPLAT_K` 2, and stubbing the BSDF,
+  light sampling, lobe sampling, guiding or the light tree one at a time:
+  still fails.
+- Cut after the camera ray (everything past `trace_ray` dead): still fails;
+  with either `trace_ray` or `splat_segment` stubbed on top of that it
+  builds; with both stubbed it fails again. Deterministic over three runs
+  each, driver shader cache off. Non-monotone like that, it looks like a
+  driver compiler bug rather than one construct; not isolated further
+  (no `spirv-val` on mew).
+
+Until it is, `GpuLook` compiles `trace` on first use (`OnceLock`), so the
+sensor kernel and `set_instances` — the depth half of the bench — run on
+NVIDIA, and nothing that only needs depth pays for the path tracer.
+
+### Levers landed (depth path), before → after
+
+160 × 120, 4096 envs, stereo depth to the host, mew's shared 3090, ms per
+step (medians; two runs after the change, because the GPU and host are
+shared and the spread is wide):
+
+| | `set_instances` | depth trace | depth readback | step | env-frames/s |
+|---|---|---|---|---|---|
+| baseline | 7 630 | ≈ 75 | ≈ 1 090 | 8 716 | 470 |
+| + O(N) emitter check | 41.5 | 75 | 920 | 1 118 | 3 665 |
+| + kept staging, decode from the map | 38.7 | 70 | 355 | 456 | 8 988 |
+| + caller-owned output (`read_dist_into`), chunk 512 | 39–49 | 63–77 | 133–199 | 217–332 | **12 349–18 851** |
+
+**T1 met** (≥ 10 000) in both runs. 512 envs: 12.4–14.3 k env-frames/s.
+
+1. **`set_instances` was O(N²).** Each placement scanned every placement
+   for emitters sharing its mesh; 122 880 placements took 7.6 s. The
+   emitting meshes are now found once per call. Same refusals, same TLAS
+   (`tests/train.rs`: a 24-env scene moved by `set_instances` gives
+   AOVs identical to one built from scratch; a moved light is refused).
+2. **Readback, not tracing, was the depth pass.** The sensor traces 2.0–4.1
+   G primary rays/s here; 8192 cameras × 19 200 pixels is 63–77 ms. The
+   readback of 629 MB took 0.9–1.1 s: a staging buffer created per read and
+   two host copies (`to_vec` of the map, then a cast `to_vec`) at ~2 GB/s.
+   `Sensor::read` keeps one staging buffer and decodes from the mapped
+   range; `Sensor::read_dist_into(&mut [f32])` writes depth into a slice
+   the caller keeps (no fresh 37 MB vector page-faulted per chunk).
+   Bit-identical to `read` (`tests/train.rs`).
+
+Readback is still two thirds of the step (≈ 3–5 GB/s). The next levers,
+not taken: f16 depth (half the bytes; needs a quality statement in
+metres), double-buffered chunks (overlap one chunk's map with the next
+trace), and leaving depth on the device for a consumer on the same GPU
+(`Sensor::buffer` exists; a wgpu → CUDA handoff for torch does not).
+
+### Not done, and why
+
+- **RGB (T2).** `GpuLook::render_cameras` (`look::train`) is written: one
+  dispatch over camera × pixel (up to 4 M threads, cameras from binding
+  63, a batch accumulator), instead of `render_batch`'s one 300-workgroup
+  dispatch per camera at 160 × 120. naga validates the module; it has
+  **not run**, because the trace pipeline it needs does not build on
+  NVIDIA, and this session runs no builds on the Mac. It needs a Metal run
+  of `train_bench --batched 1` against `--batched 0` (and an identity
+  test against `render_batch`) before it counts. The other RGB levers
+  (raster/primary + low-spp + denoiser, splats for the room, f16 and
+  fewer wavelengths, cached static lighting) were not started.
+- **Light sampling across replicated envs.** Each env's ceiling light is in
+  the one emitter table, so NEE in env 0 picks env 4095's light unless the
+  light tree's distance bound suppresses it. The bench prints relMSE for
+  env 0 at N envs against 1024 spp for exactly this; unmeasured until RGB
+  runs.
+- **Gradients.** The depth path and `render_cameras` are forward only.
+  `GpuPrb` (path replay, visibility gradients) is untouched and still the
+  differentiable renderer; kosm-formal's ask — one forward/replay over B
+  (placement, camera) sets — is the batched-gradient piece and is not
+  started. Nothing here removes or slows a gradient path.
+
+### The batched API (proposed to irys-eyes and kosm-formal through the coordinator; not yet confirmed)
+
+```rust
+// one scene: N envs = N placements in one TLAS; statics (and every emitter) first
+let mut g = GpuLook::new(ctx, &scene)?;
+let mut sen = Sensor::new(&g, (w, h), cams_per_chunk);
+let mut depth = vec![0f32; cams.len() * w * h];          // kept across steps
+loop {
+    g.set_instances(&placements)?;                       // robots moved; O(N)
+    for (c, out) in cams.chunks(k).zip(depth.chunks_mut(k * w * h)) {
+        sen.trace(c, aov::DIST);                          // camera-major; env e = cams[2e], cams[2e + 1]
+        sen.read_dist_into(out);
+    }
+    // RGB, once it runs on the target GPU:
+    // let rgb = g.render_cameras(&cams, &Opts { spp, max_bounces, ..Opts::default() });
+}
+```
+
+Other AOVs (`INST`, `NORMAL`, `MAT`, `SIGMA`) come from `Sensor::read`.
+Cameras are `Pinhole::at(rot, pos).camera()` (OpenCV). Gradients: `GpuPrb`.
+
+### The NVIDIA kernel bug, narrowed (2026-12-15, later)
+
+`internal_error_panic` gives the raw result: `vkCreateComputePipelines` →
+`VK_ERROR_UNKNOWN`. naga's SPIR-V for `trace` (other entries removed) passes
+`spirv-val --target-env vulkan1.2`; with them, the only complaint is the
+`ArrayStride` on workgroup arrays (VUID-10684), and `trace` with every
+workgroup variable and atomic removed still fails. So the driver (580.196)
+fails on valid SPIR-V. Not fixed; open options are a newer driver, another
+NVIDIA box to confirm, or splitting the megakernel.
+
+### The NVIDIA kernel bug, found and fixed (2026-12-15, later still)
+
+The construct is the Sobol table. `SOBOL_T` (3072 words) and `QKEY` were
+module `const` arrays spliced into the look module and indexed at run time
+in `sobol`. naga lowers every run-time index into a `const` array to a
+Function-storage copy: `OpVariable %_ptr_Function__arr_uint_uint_3072` plus
+an `OpStore` of the whole composite. That is four 12 KiB local copies per
+`sobol` call, inlined along `trace`'s path loop, and the 580.196 compiler
+faults on it. It is the same bug the wavefront already avoided in `bounce`
+(`gpu::sobol_offsets`, the `qtab` buffer); the look kernel kept the
+`const`. A greedy reducer that stubs one helper at a time while the crash
+holds kept `owen`, `sobol` and `draw4` alive. The proof is an A/B pair: the same
+module with `SOBOL_T` as `var<storage, read>` builds, and the `const` version
+loses the device. A small kernel with the same table, with or without ray
+queries, builds, so the earlier non-monotone stubbing results were the kernel's
+size crossing a threshold, not separate bugs.
+
+Fix: the look module reads the table and keys from a storage buffer,
+`sobq` at binding 56 (`gpu::sobol_words`, `gpu::sobol_binding`). The words
+are unchanged, so the stream is the CPU's word for word. The Mac Metal
+tests (`look_scene`, `m1`, `train`: 15 of 15) pass before and after. The
+repro (WGSL + naga SPIR-V, both variants) is in
+`crates/irys-diff/tests/data/nvidia-const-array/` for filing with NVIDIA,
+or with naga, since it could copy only the indexed element.
+
+### RGB on the 3090 after the fix (T2, measured)
+
+`train_bench --size 160x120 --steps 5`, 1 spp, 2 bounces, stereo RGB + depth
+per env-frame, shared 3090 (load ~45, 22 GB in use by other jobs):
+
+| envs | `render_batch` (per camera) | `render_cameras` (batched) | rgb ms/step (batched) |
+|---|---|---|---|
+| 64 | 1415 env-frames/s | 1285 | 44 |
+| 512 | 446 | 851 | 567 |
+| 4096 | — | 832 | 4525 |
+
+Batching is 1.9× at 512 envs and is flat per env from 512 up (≈1.1 ms/env),
+so the limit is path-tracing throughput (~35 Mpix·spp/s), not dispatch.
+**T2 is not met**: RGB is ~12× short of 10k env-frames/s. Quality for env 0
+against 1024 spp, 7 bounces: relMSE 1.00 (64 envs), 1.08 (512), 1.49 (4096);
+bounce-truncation bias 0.067. The rise at 4096 is the cost of N replicated
+lights. Raw 1 spp frames are mostly speckle (`train_bench --rgb-video`), so
+a denoiser or raster primary pass is the next lever before RL can use RGB.
+Tests on the 3090: `look_scene` 7/7, `m1` 6/6, `train` 2/2.
+
+### Fast RGB: the eye's tricks (`look::fast`, 2026-12-15)
+
+`FastRgb::render` turns the batch path tracer's 1–2 spp into a usable image,
+all on the device, forward only (`GpuPrb` is untouched):
+
+- **Fovea:** pixels outside 0.6 half-heights of the centre take 1 sample,
+  the fovea 2 (`prof.y`/`guide.y` in `trace`, batched only).
+- **Split channels:** shading is path traced at half resolution; the sensor
+  kernel's full-resolution depth, normal and material steer the filters
+  and a joint-bilateral upsample. Colour is divided out (base colour per
+  material) and multiplied back. Directly seen emitters are left out of the
+  trace (`prof.z`) and put back exactly per pixel, so they never bleed.
+- **Temporal:** per-camera history at trace resolution, reprojected by
+  depth through the previous camera (pinhole axes are not orthonormal: a
+  3 × 3 solve), kept when depth agrees within 2 % and normals within 25°;
+  exponential average, at least 10 % new.
+- **À-trous:** 3 passes (steps 1, 2, 4), stopped by depth, normal and
+  luminance; the luminance stop uses the pixel's temporal variance once it
+  has 4 frames of history, the 3 × 3 spread before that (SVGF).
+- **Adaptation:** per camera, log-average luminance over a floor at 1 % of
+  the mean, smoothed over frames, scaled to 0.18 (gain within 1/64–64).
+
+Tests (`tests/fast.rs`, Metal and the 3090): all tricks off equals
+`render_cameras` (1.2e-7); temporal alone converges 10× in 16 frames; the
+full path beats raw 1 spp 2.3× on frame 1 and 3.8× by frame 12 on a static
+scene, keeping the mean; a 10× light adapts to the same median.
+On a clean, static scene half-res shading and à-trous leave a small blur
+bias (`ablation_by_frame`) that temporal alone would converge past.
+
+3090 (`train_bench --fast 1 --spp 2`, 160 × 120, 20 steps, shared GPU):
+
+| envs | raw 1 spp env-frames/s | fast env-frames/s | relMSE (same bounces) raw → fast |
+|---|---|---|---|
+| 64 | 1285 | 1133–1358 | 1.40 → 0.033 |
+| 512 | 851 | 960 | 1.49 → 0.032 |
+| 4096 | 832 | not measured | — |
+
+At 4096 envs the fast buffers (≈1.3 GB of history) did not fit beside
+the other jobs on mew (22.5 of 24 GB in use): allocation failed, so that
+row is invalid and is left out. The remaining error is the 2-bounce
+truncation (relMSE 0.069 vs 7 bounces), no longer noise.
+Clip: `train_bench --fast 1 --rgb-video` (16 envs, fast vs 256 spp).
+Still visible: dark dots where a pixel's history keeps rejecting (box faces,
+the 1-spp periphery). T2 (10k env-frames/s RGB) is still not met: shading
+throughput, not noise, is now the limit.
+
+### Fast RGB, round 2: dark dots and bounces
+
+- **Dark dots** were pixels black a few frames running: temporal variance
+  0, so the luminance stop refused every neighbour. Where a pixel sits far
+  below its neighbourhood the spatial spread now stands in.
+- **Grazing walls** stayed noisy because a relative depth test rejects
+  neighbours (and history) on any surface seen edge-on. À-trous,
+  upsample and reprojection now weigh by distance from the tangent plane.
+  Cost: on the flat top-down test scene, frame-12 relMSE 0.0025 → 0.0037
+  (test bounds loosened to match, with the reason).
+- **Bounces** (512 envs, 3090 shared, `--fast 1 --spp 2`):
+
+| bounces | env-frames/s | relMSE vs 7-bounce ref | of it, bounce bias |
+|---|---|---|---|
+| 2 | 1352 | 0.098 | 0.069 |
+| 3 | 955 | 0.047 | 0.023 |
+| 4 | 1097 | 0.028 | 0.007 |
+
+  Timings on the shared GPU are noisy (3 came out slower than 4); the cost
+  of 4 over 2 is roughly 20 %. `FastOpts::default` is now 4 bounces.
+  Clip: `irys-train/train-rgb-fast2.mp4` in the shared notes.
+
+### The pose gradient's interior term on the device, batched (`gpu::pose`)
+
+`interior::walk`, ported step for step to WGSL in forward mode
+(`gpu/interior.wgsl`). A dual is (value, one tangent), so each thread is
+one (item, path, parameter) and re-traces its path once per parameter.
+B items run in one dispatch. Each item is traced through **its own
+top-level tree** over the shared bottom-level trees, in its own frame.
+There are no world offsets, so an item cannot see its neighbours under an
+open sky, and it rounds exactly as it does alone. `∂ℒ/∂image` is uploaded
+per pixel, and the lane weights are computed on the device (`lane_rgb`).
+
+API: `interior_batch(&mut GpuInterior, scene, &[vis::BatchItem], θ, seed)`.
+It sits beside `vis::boundary_batch`, so `pose_vjp_batch` is the sum of
+those two. Item b is drawn at `item_seed(seed, b)`, the seed
+`boundary_batch` uses. `push`/`run` take any `Tangents`, rig or camera.
+
+It handles what the CPU term handles: environment light only, triangles
+with flat normals, SplitMix64 draws, no roulette, ReSTIR or guiding.
+`new` asserts these.
+
+Checks (`tests/pose_gpu.rs`, Metal and RTX 3090):
+- Each item against the CPU f64 `interior::interior` from the same paths:
+  rel 1e-7 to 5e-6 on the rig (4 items) and on the 7 camera parameters.
+- An item in a batch of 5 is bit-identical to the same item run alone.
+
+Timing (48 × 36, 4 spp, depth 2, 3-parameter arm, per item):
+
+| | B 1 | B 8 | B 64 |
+|---|---|---|---|
+| RTX 3090 (mew, shared) | 0.43 ms | 0.11 ms | **0.05 ms** |
+| mew CPU (`interior::interior`) | 10.9 ms | 15.4 ms | 17.1 ms |
+| M-series GPU | 0.62 ms | 0.20 ms | 0.07 ms |
+| M-series CPU | 1.6 ms | 1.5 ms | 1.6 ms |
+
+That is about 340× the mew CPU at B 64. Host staging is microseconds.
+
+### Gradients on the device: kosm's edge term (`phase2d::gpu_box_silhouette_matches_central_differences`)
+
+`vis::boundary` with its pair trace on `GpuPrb` point mode (one wavefront
+kept across seeds) against central differences of the box's silhouette:
+φ0 +6.29 ± 0.11 vs +5.93 (z +3.4), φ1 +0.228 ± 0.030 vs +0.236, φ2 −7.727 ±
+0.031 vs −7.728, inside the CPU test's tolerance. 40 × 30, 8192 edge
+samples, mew: **10.4 ms per gradient on the device, 17.3 ms on the CPU**
+(the host's edge sampling is the rest). Batched forward/replay over B
+(placement, camera) sets and the device interior term are not started.
+
+### Batched edge term: one trace for B items (`vis::boundary_batch`)
+
+`Scene::set_point_rays` gives every point of a points frame its own world
+ray (CPU `camera_ray` and the device's `gen`, binding 37, `points == 2`),
+so B items — each its own rig (its env's copy of the robot), pose and
+camera — trace all their edge pairs in **one** `GpuPrb::forward`.
+`EdgeSamples::gradient_at` keys wavelengths by the item's first pair in the
+frame. Without point rays, every path is bit-for-bit what it was.
+
+`phase2d::batched_edge_term_matches_central_differences` (8 boxes in 8 envs
+40 m apart, 8192 samples each, mew):
+
+- each item's device edge term equals the CPU's on the same frame (rel <
+  2e-3, all items, all φ);
+- averaged over 8 items × 6 seeds: φ0 +6.137 ± 0.086 vs central +5.927
+  (z +2.5), φ1 +0.262 ± 0.027 vs +0.236, φ2 −7.679 ± 0.016 vs −7.728
+  (z +3.1), inside the CPU test's tolerance;
+- **time: no win yet.** One batch 104 ms, of which the device trace is
+  9.7 ms; eight separate calls 89 ms, traces 8.2 ms. The host's edge
+  sampling (`EdgeSamples::new`: per-sample rig differencing and
+  projection, per item) is ~90 % of a gradient. Batching the trace is the
+  right shape, but the lever is putting the sampling on the device too
+  (`GpuEdges`, phase 2e, exists for one camera; it needs the per-item
+  camera and rig), then the interior term (kosm's step 3).
+
+### Device edge sampling, batched (`gpu::boundary_batch_device`)
+
+Each item's `GpuEdges` records its draw, and its camera's rays (`edge_rays`), into the
+shared point-ray frame; one submit, one readback of every item's weights, one
+forward, then `gradient_at` per item. Agrees with the host-sampled
+`vis::boundary_batch` over seeds (`tests/edges_batch.rs`, |z| < 1.4).
+
+| 3090, per batch | device-sampled | host-sampled |
+|---|---|---|
+| 3 items × 4096 | 6.3 ms | 17.1 ms |
+| 16 items × 8192 | 44.0 ms | 170.4 ms |
+| 64 items × 8192 | 234.3 ms | 509.8 ms |
+
+### RGB toward 10k: the cost was the readback, not the path tracing (2026-12-15)
+
+Profiling `look::fast` on the 3090 (512 envs, 160×120 stereo; `train_bench
+--prof`, phase timers in `FastRgb::timing`) found the trace was not the
+bottleneck:
+
+- PF_* switches barely moved it: Lambert-only 464 → 373 ms, no NEE slower, 1
+  bounce 342 ms. With the readback skipped, rgb fell 464 → 198 ms; at 1 spp, 1
+  bounce, still 157 ms.
+- What remained was the f32 readback: 1024 cameras × 19,200 px × 16 B = 315 MB
+  per step, mapped (~160–210 ms with the device wait), then 65–106 ms on the host
+  converting vec4 to rgb.
+
+Lever: `FastRgb::render_rgba8(look, cams, &mut [u8], &mut [f32])`. A `pack8`
+pass writes sRGB RGBA8 and the G-buffer's distance for every chunk into one
+global buffer, read back in one map with no per-frame allocation; the separate
+depth pass goes too (the fast pass already traces DIST for the same cameras).
+Exact: colour within 0.5 LSB of `render()` sRGB-encoded, depth bit-identical to
+the sensor's (`tests/fast.rs::rgba8_is_render_encoded_with_the_sensors_distance`).
+
+| 3090, 160×120 stereo, fast | step ms | env-frames/s |
+|---|---|---|
+| 512 envs, 1 spp 2 b, f32 readback + depth pass (before) | 261 | 1,959 |
+| 512 envs, 1 spp 2 b, `render_rgba8` | 64 | **7,951** |
+| 1024 envs, 1 spp 2 b, `render_rgba8` | 133 | 7,674 |
+| 512 envs, 2 spp 4 b, `render_rgba8` | 113 | 4,518 |
+
+Short of the 10k bar (step ≤ 51 ms at 512 envs). The rest is device work
+(~40–50 ms: G-buffer, trace, filters) and the map wait, done serially each step.
+Next: double-buffer, so step N's readback overlaps step N+1's device work.
+Pre-registered bar: 10,000 env-frames/s at 512 envs, 160×120 stereo RGB + depth,
+1 spp, 2 bounces, frames identical to the synchronous path.
+
+### Two frames in flight (`FastRgb::begin_rgba8` / `end_rgba8`)
+
+`render_rgba8` split in two: `begin` records and submits a frame and maps its
+readback slot asynchronously (two slots), `end` waits for the oldest and copies it
+out. Scene and camera changes between them are queue-ordered, so each frame is the
+state at its `begin`; `tests/fast.rs::begin_end_in_flight_is_render_rgba8` checks
+four frames, the scene moving between them, bit for bit against the synchronous
+path (Metal and Vulkan). For RL: step N renders while N−1 is read, i.e. two env
+groups alternating, or a one-step observation lag.
+
+`set_instances` waited for the whole device after every TLAS build (a workaround
+for Metal's missing barrier after an acceleration-structure build), which drained
+the frame in flight every step. The wait is now Metal's alone; on Vulkan wgpu
+places the barrier.
+
+| 3090, 512 envs, 160×120 stereo RGB + depth, 1 spp 2 b | step ms | env-frames/s |
+|---|---|---|
+| `render_rgba8` (synchronous) | 64 | 8,001 |
+| `begin`/`end`, pipelined (2 of 3 runs; the third 8,228) | 54 | **9,553**, 9,529 |
+
+**The 10k bar is not met: 9.5k.** With every render pass skipped the pipelined step
+is still ~40 ms (`IRYS_FAST_SKIP`, not committed): the render is ~13 ms of the
+step, the rest is moving 235 MB of colour + depth per step to the host and copying
+it out (copy 14 ms alone, ~38 ms with the device writing the other slot). Measured
+while mew was loaded (load average ~29 on 24 cores from other jobs); a threaded
+copy came out worse under that load and was not kept. Levers left, all on bytes:
+RGB without alpha (−17 %), depth as f16 (lossy, −17 %), or handing the consumer the
+mapped slice instead of a copy.
+
+**Zero-copy (`end_rgba8_with`, `train_bench --rgba8 3`).** The consumer gets the
+mapped slices in place; host copy drops 15 → 2.4 ms/step. Re-measured (3 runs each,
+30 steps, load average still 10–20 with 91 sessions on mew, so not quiet):
+
+| same box, later | step ms | env-frames/s |
+|---|---|---|
+| synchronous | 71–74 | 6,956–7,157 |
+| pipelined, copy | 94–99 | 5,168–5,403 |
+| pipelined, zero-copy | 103 | 4,958–4,986 |
+
+Under this load the pipelined paths lose to synchronous and zero-copy gains
+nothing: device+map (~45–51 ms) dominates, i.e. PCIe/driver contention from other
+jobs, not our copy. The earlier 9.5k stands as the best measured; the ranking
+between modes is not settled until mew is genuinely idle. Zero-copy is kept: it is
+lossless and removes the copy from the step.

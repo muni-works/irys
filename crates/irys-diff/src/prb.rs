@@ -674,6 +674,10 @@ pub struct Scene {
     /// of a pair — the two sides of an edge sample ([`crate::vis`]) — draw
     /// the same wavelengths and the same uniforms after the camera.
     pub(crate) points: Option<Vec<[f64; 2]>>,
+    /// With [`Scene::points`]: each point's own primary ray (world origin,
+    /// direction), overriding the camera — the training batch's many
+    /// cameras in one frame ([`Scene::set_point_rays`]).
+    pub(crate) point_rays: Option<Vec<([f64; 3], [f64; 3])>>,
     pub(crate) tan_half: f64,
     pub(crate) eye: Point3,
     pub(crate) forward: Vec3,
@@ -918,6 +922,7 @@ impl Scene {
             roulette: None,
             guide: None,
             points: None,
+            point_rays: None,
             tan_half: half_fov_deg.to_radians().tan(),
             eye,
             forward,
@@ -1095,6 +1100,23 @@ impl Scene {
             assert!(p.len() % 2 == 0, "points come in pairs");
         }
         self.points = points;
+        self.point_rays = None;
+    }
+
+    /// Give every point of [`Scene::points`] its own primary ray (world
+    /// origin, unnormalised direction) instead of the camera's: B items'
+    /// cameras traced in one frame, pairs still keyed together. `None`: the
+    /// camera again.
+    pub fn set_point_rays(&mut self, rays: Option<Vec<([f64; 3], [f64; 3])>>) {
+        if let Some(r) = &rays {
+            assert_eq!(Some(r.len()), self.points.as_ref().map(Vec::len), "one ray per point");
+        }
+        self.point_rays = rays;
+    }
+
+    /// The per-point rays, if any.
+    pub fn point_rays(&self) -> Option<&[([f64; 3], [f64; 3])]> {
+        self.point_rays.as_deref()
     }
 
     /// The points being traced, if any.
@@ -1185,6 +1207,10 @@ impl Scene {
             (px % w) as f64 + rng.uniform(),
             (px / w) as f64 + rng.uniform(),
         );
+        if let Some(r) = &self.point_rays {
+            let (o, d) = r[path];
+            return Ray::new(Point3::new(o[0], o[1], o[2]), Vec3::new(d[0], d[1], d[2]));
+        }
         if let Some(p) = &self.points {
             let [sx, sy] = p[path];
             return Ray::new(self.eye, self.forward + self.right * sx + self.up * sy);

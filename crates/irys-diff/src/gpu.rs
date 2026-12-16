@@ -56,6 +56,7 @@ const RT: &str = include_str!("gpu/rt.wgsl");
 const COMPACT: &str = include_str!("gpu/compact.wgsl");
 
 mod rt;
+pub mod pose;
 
 /// The wavefront's WGSL: with the hardware walk compiled in when the device
 /// has ray queries (`rt.wgsl`, chosen per pass by `Params::rt`), else the
@@ -70,17 +71,23 @@ fn wavefront_src(hw: bool, rest: &str) -> String {
     }
 }
 
-/// `qmc::byte_tables` (dimensions 1–3, four byte tables each) and
-/// `qmc::value_keys` as WGSL module constants, so the device's direction
-/// numbers and scramble keys are the CPU's by construction.
-pub(crate) fn sobol_const() -> String {
-    let words: Vec<String> = crate::qmc::byte_tables().iter().map(|w| format!("{w}u")).collect();
-    let keys: Vec<String> = crate::qmc::value_keys().iter().map(|w| format!("{w}u")).collect();
+/// `qmc::byte_tables` (dimensions 1–3, four byte tables each) then
+/// `qmc::value_keys`: the look kernel's Sobol storage buffer, so the device's
+/// direction numbers and scramble keys are the CPU's by construction.
+pub(crate) fn sobol_words() -> Vec<u32> {
+    let mut w = crate::qmc::byte_tables().to_vec();
+    w.extend_from_slice(&crate::qmc::value_keys());
+    w
+}
+/// The WGSL declaration of `sobol_words` at `binding`. Like the wavefront's
+/// `qtab`, it is a buffer and not a module-constant array: NVIDIA's Vulkan
+/// compiler (RTX 3090, driver 580.196) faults and loses the device compiling
+/// the look `trace` kernel when the 3072-word table is a `const` indexed at
+/// run time (`tests/data/nvidia-const-array/`).
+pub(crate) fn sobol_binding(binding: u32) -> String {
     format!(
-        "const SOBOL_T = array<u32, {}>({});\nconst QKEY = array<u32, 4>({});\n",
-        words.len(),
-        words.join(", "),
-        keys.join(", ")
+        "@group(0) @binding({binding}) var<storage, read> sobq: array<u32>;\nconst QKEY_OFF: u32 = {}u;\n",
+        crate::qmc::byte_tables().len()
     )
 }
 /// Where `sampler_tables` puts the Sobol byte tables and scramble keys, as
@@ -341,6 +348,7 @@ pub struct GpuPrb {
     ids: wgpu::Buffer,
     geo: wgpu::Buffer,
     points: wgpu::Buffer,
+    rays: wgpu::Buffer,
     /// Phase 3: emitter triangles (`pack_lights`).
     lights: wgpu::Buffer,
     /// ReSTIR DI: this frame's G-buffer, the previous one's, this frame's
@@ -371,6 +379,9 @@ pub struct GpuPrb {
     pub timing: Timing,
     /// The next pass's points are on the device already ([`GpuEdges`]).
     device_points: std::cell::Cell<bool>,
+    /// The next pass's point rays are on the device already
+    /// ([`GpuEdges::sample_at`]).
+    device_rays: std::cell::Cell<bool>,
     /// Speed piece 1: the hardware acceleration structures, where the
     /// device has ray queries.
     accel: Option<rt::Accel>,
@@ -703,6 +714,7 @@ impl GpuPrb {
         let ids = init("prim ids", bytemuck::cast_slice(&ids), room / 4);
         let geo = init("prims", bytemuck::cast_slice(&geo), 0);
         let points = storage("points", scene.points().map_or(0, |p| p.len() as u64 * 8));
+        let rays = storage("point rays", scene.points().map_or(0, |p| p.len() as u64 * 32));
         let lights = init("lights", bytemuck::cast_slice(&pack_lights(scene)), 0);
         let qtab = init("sampler tables", bytemuck::cast_slice(&sampler_tables()), 0);
         // ReSTIR DI: G-buffers (three vec4 per slot) and reservoirs (two),
@@ -857,6 +869,7 @@ impl GpuPrb {
                     (0, &params),
                     (1, &path_buf),
                     (26, &points),
+                    (37, &rays),
                     (54, &g_nrec),
                     (56, &qtab),
                     (72, &lams),
@@ -999,6 +1012,7 @@ impl GpuPrb {
             ids,
             geo,
             points,
+            rays,
             lights,
             restir: [g_cur, g_prev, r_a, r_prev],
             guide: [g_hist, g_cdf, g_ok, g_cnt],
@@ -1016,6 +1030,7 @@ impl GpuPrb {
             acc_frames: 0,
             timing: Timing::default(),
             device_points: std::cell::Cell::new(false),
+            device_rays: std::cell::Cell::new(false),
             accel,
             hw: std::env::var("IRYS_RT").map_or(true, |v| v != "sw"),
         }
@@ -1079,7 +1094,11 @@ impl GpuPrb {
             cap: self.paths,
             base,
             total: scene.paths() as u32,
-            points: scene.points().is_some() as u32,
+            points: match (scene.points(), scene.point_rays()) {
+                (None, _) => 0,
+                (Some(_), None) => 1,
+                (Some(_), Some(_)) => 2,
+            },
             rt: (self.accel.is_some() && self.hw) as u32,
             sun: {
                 let e = &scene.env;
@@ -1231,6 +1250,16 @@ impl GpuPrb {
                 "points frame size"
             );
             q.write_buffer(&self.points, 0, bytemuck::cast_slice(&p32));
+        }
+        if let Some(r) = scene.point_rays()
+            && !self.device_rays.replace(false)
+        {
+            let r32: Vec<[f32; 8]> = r
+                .iter()
+                .map(|(o, d)| [o[0] as f32, o[1] as f32, o[2] as f32, 0.0, d[0] as f32, d[1] as f32, d[2] as f32, 0.0])
+                .collect();
+            assert!(r32.len() as u64 * 32 <= self.rays.size(), "point rays frame size");
+            q.write_buffer(&self.rays, 0, bytemuck::cast_slice(&r32));
         }
         for c in 0..self.chunks {
             q.write_buffer(
@@ -1714,8 +1743,8 @@ pub struct EdgeTiming {
 /// sum, sampling and the ownership rays are the device's, deterministic
 /// (no atomics; the scan runs in a fixed order).
 pub struct GpuEdges {
-    pipes: [wgpu::ComputePipeline; 5],
-    groups: [wgpu::BindGroup; 5],
+    pipes: [wgpu::ComputePipeline; 6],
+    groups: [wgpu::BindGroup; 6],
     ep: wgpu::Buffer,
     params: wgpu::Buffer,
     xf: wgpu::Buffer,
@@ -1848,6 +1877,7 @@ impl GpuEdges {
             "scan_tops",
             "scan_fill",
             "edge_sample",
+            "edge_rays",
         ]
         .map(pipe);
         let bind = |p: &wgpu::ComputePipeline, e: &[(u32, &wgpu::Buffer)]| {
@@ -1898,6 +1928,7 @@ impl GpuEdges {
                     (36, &smp),
                 ],
             ),
+            bind(&pipes[5], &[(0, &params), (27, &ep), (35, &pts), (38, &gp.rays)]),
         ];
         if let Some(e) = pollster::block_on(scope.pop()) {
             panic!("irys-diff gpu edges: {e}");
@@ -1934,13 +1965,69 @@ impl GpuEdges {
         phi: &[f64],
         seed: u64,
     ) -> crate::vis::EdgeSamples {
+        self.sample_at(gp, scene, rig, phi, seed, None)
+    }
+
+    /// [`sample`](Self::sample) for one item of a batch: its `2 n` points go
+    /// to `gp`'s point frame from point `base` on, and with them their
+    /// world rays from `scene`'s (the item's) camera, so one point-ray
+    /// forward traces every item ([`boundary_batch_device`]).
+    pub fn sample_at(
+        &mut self,
+        gp: &GpuPrb,
+        scene: &Scene,
+        rig: &crate::vis::Rig,
+        phi: &[f64],
+        seed: u64,
+        base: Option<u32>,
+    ) -> crate::vis::EdgeSamples {
+        let t0 = Instant::now();
+        let dev = &gp.ctx.device;
+        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.encode_at(gp, scene, rig, phi, seed, base, &mut enc);
+        let host = t0.elapsed();
+        let t1 = Instant::now();
+        gp.ctx.queue.submit([enc.finish()]);
+        let out = gp.read(&self.smp, self.n as usize * (2 + self.np as usize));
+        self.timing = EdgeTiming {
+            host,
+            device: t1.elapsed(),
+        };
+        self.samples_from(&out)
+    }
+
+    /// The weights of a draw read back from [`smp`](Self::encode_at)'s buffer.
+    fn samples_from(&self, out: &[f32]) -> crate::vis::EdgeSamples {
+        let stride = 2 + self.np as usize;
+        let (mut pixel, mut weight, mut visible) = (Vec::new(), Vec::new(), 0);
+        for s in out.chunks_exact(stride) {
+            pixel.push(s[0] as usize);
+            visible += (s[1] > 0.0) as usize;
+            weight.push(s[2..].iter().map(|&x| x as f64).collect());
+        }
+        crate::vis::EdgeSamples::from_parts(pixel, weight, visible)
+    }
+
+    /// A draw's uniforms written and its passes recorded into `enc` (not
+    /// submitted): a batch records every item's, submits once and reads
+    /// every item's weights in one map ([`boundary_batch_device`]).
+    #[allow(clippy::too_many_arguments)]
+    fn encode_at(
+        &mut self,
+        gp: &GpuPrb,
+        scene: &Scene,
+        rig: &crate::vis::Rig,
+        phi: &[f64],
+        seed: u64,
+        base: Option<u32>,
+        enc: &mut wgpu::CommandEncoder,
+    ) {
         use crate::vis::RIG_H;
         assert_eq!(
             rig.moving, self.moving,
             "the rig this sampler was built for"
         );
         assert_eq!(phi.len(), self.np as usize);
-        let t0 = Instant::now();
         let np = phi.len();
         let shifted: Vec<[Vec<irys_core::Transform>; 2]> = (0..np)
             .map(|j| {
@@ -1987,13 +2074,9 @@ impl GpuEdges {
                 policy: self.policy,
                 blocks: self.blocks,
                 eps_px: crate::vis::EPS_PX as f32,
-                _p: [self.debug as u32, 0, 0],
+                _p: [self.debug as u32, base.unwrap_or(0), 0],
             }),
         );
-        let host = t0.elapsed();
-        let t1 = Instant::now();
-        let dev = &gp.ctx.device;
-        let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
             let go = |pass: &mut wgpu::ComputePass, p: usize, groups: u32| {
@@ -2007,23 +2090,17 @@ impl GpuEdges {
             go(&mut pass, 2, 1);
             go(&mut pass, 3, self.blocks.div_ceil(WG));
             go(&mut pass, 4, self.n.div_ceil(WG));
+            if base.is_some() {
+                go(&mut pass, 5, (2 * self.n).div_ceil(WG));
+            }
         }
-        enc.copy_buffer_to_buffer(&self.pts, 0, &gp.points, 0, 2 * self.n as u64 * 8);
-        q.submit([enc.finish()]);
+        let at = base.unwrap_or(0) as u64;
+        assert!((at + 2 * self.n as u64) * 8 <= gp.points.size(), "the point frame holds this item");
+        enc.copy_buffer_to_buffer(&self.pts, 0, &gp.points, at * 8, 2 * self.n as u64 * 8);
         gp.device_points.set(true);
-        let stride = 2 + np;
-        let out = gp.read(&self.smp, self.n as usize * stride);
-        let (mut pixel, mut weight, mut visible) = (Vec::new(), Vec::new(), 0);
-        for s in out.chunks_exact(stride) {
-            pixel.push(s[0] as usize);
-            visible += (s[1] > 0.0) as usize;
-            weight.push(s[2..].iter().map(|&x| x as f64).collect());
+        if base.is_some() {
+            gp.device_rays.set(true);
         }
-        self.timing = EdgeTiming {
-            host,
-            device: t1.elapsed(),
-        };
-        crate::vis::EdgeSamples::from_parts(pixel, weight, visible)
     }
 
     /// After a [`GpuEdges::debug`] draw: per sample, where it landed as a
@@ -2055,4 +2132,65 @@ impl GpuEdges {
             .map(|p| [p[0] as f64, p[1] as f64])
             .collect()
     }
+}
+
+/// [`crate::vis::boundary_batch`] with every item's edge samples drawn on
+/// the device: item `b`'s sampler `ges[b]` (built for its rig, `n` samples)
+/// writes its points and its camera's rays into `gp`'s point-ray frame at
+/// `2 n b`, and one forward traces the batch. `gp` must be built for a
+/// scene in point-ray mode with `2 n B` points. Item `b` draws with
+/// [`pose::item_seed`]`(seed, b)`; the frame is traced at `seed`. Returns
+/// each item's `∂ℒ/∂φ` edge term. `scene`'s camera is left as it came, its
+/// points and rays as placeholders of the frame's size; the items' poses
+/// stay applied.
+pub fn boundary_batch_device(
+    gp: &mut GpuPrb,
+    ges: &mut [GpuEdges],
+    scene: &mut Scene,
+    items: &[crate::vis::BatchItem],
+    theta: &[f64; PARAMS],
+    seed: u64,
+) -> Vec<Vec<f64>> {
+    assert_eq!(ges.len(), items.len(), "a sampler per item");
+    let cam0 = scene.camera();
+    for it in items {
+        it.rig.pose(scene, it.phi);
+    }
+    gp.update_geometry(scene);
+    let total: usize = ges.iter().map(|g| 2 * g.n as usize).sum();
+    if scene.points().is_none_or(|p| p.len() != total) || scene.point_rays().is_none() {
+        scene.set_points(Some(vec![[0.0; 2]; total]));
+        scene.set_point_rays(Some(vec![([0.0; 3], [0.0, 1.0, 0.0]); total]));
+    }
+    let mut enc = gp.ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+    let mut base = 0u32;
+    for (b, (it, ge)) in items.iter().zip(ges.iter_mut()).enumerate() {
+        let (e, f, r, u, t) = it.camera;
+        scene.set_camera(e, f, r, u, t);
+        ge.encode_at(gp, scene, it.rig, it.phi, pose::item_seed(seed, b), Some(base), &mut enc);
+        base += 2 * ge.n;
+    }
+    gp.ctx.queue.submit([enc.finish()]);
+    let all = gp.read_many(&ges.iter().map(|g| (&g.smp, g.n as usize * (2 + g.np as usize))).collect::<Vec<_>>());
+    let mut sets = Vec::with_capacity(items.len());
+    let mut at = 0;
+    for g in ges.iter() {
+        let k = g.n as usize * (2 + g.np as usize);
+        sets.push(g.samples_from(&all[at..at + k]));
+        at += k;
+    }
+    let l = widen(&gp.forward(scene, theta, seed));
+    let nw = scene.wavelengths;
+    let mut first = 0;
+    let mut out = Vec::with_capacity(items.len());
+    for (it, es) in items.iter().zip(&sets) {
+        let (e, f, r, u, t) = it.camera;
+        scene.set_camera(e, f, r, u, t);
+        let span = 2 * es.len() * nw;
+        out.push(es.gradient_at(scene, seed, first, &l[2 * first * nw..2 * first * nw + span], it.d_img));
+        first += es.len();
+    }
+    let (e, f, r, u, t) = cam0;
+    scene.set_camera(e, f, r, u, t);
+    out
 }

@@ -171,7 +171,13 @@ pub struct Frame {
 /// What the device holds for one scene.
 pub struct GpuLook {
     ctx: &'static GpuContext,
-    pipe: wgpu::ComputePipeline,
+    /// The path tracer, compiled on first use: the sensor kernel and
+    /// `set_instances` never need it, and NVIDIA's Vulkan driver (580.x on an
+    /// RTX 3090) loses the device compiling it (docs/design.md, "Training
+    /// batch"), which must not take the depth path down with it.
+    pipe: std::sync::OnceLock<wgpu::ComputePipeline>,
+    module: wgpu::ShaderModule,
+    pipe_layout: wgpu::PipelineLayout,
     probe_pipe: wgpu::ComputePipeline,
     group: wgpu::BindGroup,
     params: wgpu::Buffer,
@@ -197,6 +203,15 @@ pub struct GpuLook {
     _tlas: wgpu::Tlas,
     /// M1: what the sensor kernel, the batch and `set_instances` share.
     pub(super) m1: super::sensor::Shared,
+    /// The bind group's layout and buffers, for the training batch's own
+    /// group (`train`): the same bindings with a camera table and a larger
+    /// accumulator.
+    pub(super) layout: wgpu::BindGroupLayout,
+    pub(super) bind_src: Vec<(u32, wgpu::Buffer)>,
+    pub(super) batch: std::sync::Mutex<Option<super::train::BatchBufs>>,
+    /// Per material: base colour × weight, 0 (`fast`: the denoiser filters
+    /// irradiance, colour divided out); for an emitter its radiance, 1.
+    pub(super) albedo: Vec<[f32; 4]>,
     /// Placed emitter triangles (lights and emissive meshes), portal triangles.
     pub emitters: (usize, usize),
     /// Light-group shares: sun, world, emitters, portals.
@@ -285,7 +300,7 @@ pub(super) fn pack_material(m: &Material, portal_off: Option<u32>) -> [[f32; 4];
 pub(super) fn module_source() -> String {
     format!(
         "enable wgpu_ray_query;\n{}{}\n{SHADER}\n{}\n{SPLAT}",
-        crate::gpu::sobol_const(),
+        crate::gpu::sobol_binding(56),
         spec_const(),
         GUIDE.replace("params.", "P.")
     )
@@ -696,6 +711,7 @@ impl GpuLook {
         let b_env = init("look env", bytemuck::cast_slice(&envt));
         let b_ltree = init("look light tree", bytemuck::cast_slice(&ltree));
         let b_ltrail = init("look light trails", bytemuck::cast_slice(&ltrail));
+        let b_sobol = init("look sobol tables", bytemuck::cast_slice(&crate::gpu::sobol_words()));
         let (w, h) = scene.size;
         let pixels = w * h;
         let storage = |label: &str, bytes: u64| {
@@ -732,8 +748,8 @@ impl GpuLook {
         let layout = dev.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("look"),
             entries: &(0..16u32)
-                .chain(50..56)
-                .chain(60..63)
+                .chain(50..57)
+                .chain(60..64)
                 .map(|b| wgpu::BindGroupLayoutEntry {
                     binding: b,
                     visibility: wgpu::ShaderStages::COMPUTE,
@@ -774,10 +790,9 @@ impl GpuLook {
                 cache: None,
             })
         };
-        let pipe = mk("trace");
         let probe_pipe = mk("probe");
         let guide_pipe = mk("guide_build");
-        let bufs: [(u32, &wgpu::Buffer); 21] = [
+        let bufs: [(u32, &wgpu::Buffer); 22] = [
             (0, &params),
             (1, &b_tris),
             (2, &b_inst),
@@ -799,6 +814,7 @@ impl GpuLook {
             (53, &g_rec),
             (54, &g_nrec),
             (55, &g_cnt),
+            (56, &b_sobol),
         ];
         let mut ents: Vec<wgpu::BindGroupEntry> = bufs
             .iter()
@@ -812,8 +828,14 @@ impl GpuLook {
         for (binding, b) in [(60, &gsplats.rec), (61, &gsplats.sh), (62, &gsplats.params)] {
             ents.push(wgpu::BindGroupEntry { binding, resource: b.as_entire_binding() });
         }
+        // 63: the batch's cameras (`train`); one vec4 here, which the kernel
+        // reads as "not batched".
+        let no_cams = storage("look batch cameras (none)", 16);
+        ents.push(wgpu::BindGroupEntry { binding: 63, resource: no_cams.as_entire_binding() });
         ents.push(wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::AccelerationStructure(&tlas) });
         let group = dev.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("look"), layout: &layout, entries: &ents });
+        let mut bind_src: Vec<(u32, wgpu::Buffer)> = bufs.iter().map(|&(b, x)| (b, x.clone())).collect();
+        bind_src.extend([(60, gsplats.rec.clone()), (61, gsplats.sh.clone()), (62, gsplats.params.clone())]);
         if let Some(e) = pollster::block_on(scope.pop()) {
             panic!("look gpu: {e}");
         }
@@ -835,7 +857,9 @@ impl GpuLook {
         };
         Some(Self {
             ctx,
-            pipe,
+            pipe: std::sync::OnceLock::new(),
+            module: module.clone(),
+            pipe_layout: pl.clone(),
             probe_pipe,
             group,
             params,
@@ -864,6 +888,22 @@ impl GpuLook {
             m1,
             emitters: (n_emit, n_portal),
             shares,
+            layout,
+            bind_src,
+            albedo: scene
+                .materials
+                .iter()
+                .map(|m| {
+                    // an emitter: its emitted radiance, and 1 in w
+                    if m.light || m.emission.iter().any(|&x| x > 0.0) {
+                        let e = m.emission.map(|x| x as f32);
+                        return [e[0], e[1], e[2], 1.0];
+                    }
+                    let c = m.pbr.base_color.map(|x| (x * m.pbr.base_weight) as f32);
+                    [c[0], c[1], c[2], 0.0]
+                })
+                .collect(),
+            batch: std::sync::Mutex::new(None),
         })
     }
 
@@ -924,10 +964,22 @@ impl GpuLook {
         &self.params
     }
     pub(super) fn trace_pipe(&self) -> &wgpu::ComputePipeline {
-        &self.pipe
+        self.pipe.get_or_init(|| {
+            self.ctx.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("look"),
+                layout: Some(&self.pipe_layout),
+                module: &self.module,
+                entry_point: Some("trace"),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        })
     }
     pub(super) fn bind_group(&self) -> &wgpu::BindGroup {
         &self.group
+    }
+    pub(super) fn params_size(&self) -> usize {
+        std::mem::size_of::<Params>()
     }
     pub(super) fn slot_bytes(&self) -> usize {
         std::mem::size_of::<Params>().next_multiple_of(256)
@@ -974,7 +1026,7 @@ impl GpuLook {
                 let mut enc = dev.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
                 {
                     let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor::default());
-                    pass.set_pipeline(&self.pipe);
+                    pass.set_pipeline(self.trace_pipe());
                     pass.set_bind_group(0, &self.group, &[0]);
                     pass.dispatch_workgroups(n.div_ceil(64) as u32, 1, 1);
                 }

@@ -71,6 +71,10 @@ struct Params {
 // (triangle, power bits) from emit_off.w.
 @group(0) @binding(14) var<storage, read> ltree: array<vec4<f32>>;
 @group(0) @binding(15) var<storage, read> ltrail: array<u32>;
+// The training batch (`train.rs`): 4 vec4 per camera (eye + tan_half, fwd,
+// right, up); thread px is camera px / (w h), pixel px % (w h). One vec4:
+// not batched (the camera is P's).
+@group(0) @binding(63) var<storage, read> bcams: array<vec4<f32>>;
 
 const PF_STATS: u32 = 1u;      // count rays, candidates, classes, occupancy
 const PF_NO_NEE: u32 = 2u;     // no next-event estimation
@@ -172,9 +176,11 @@ fn rand(s: ptr<function, vec2<u32>>) -> f32 {
 //
 // Burley's shuffled, Owen-scrambled Sobol: a path draws 4-tuples, each
 // tuple its own scramble of dimensions 0-3 keyed by (pixel, tuple), the
-// sample index shuffled per tuple. `SOBOL_T`, `QKEY` (the host splices them
-// in from `qmc::byte_tables` / `value_keys`) and `SPEC_CDF`
-// (`qmc::Spectral`, the wavelength CDF by film response) are module constants.
+// sample index shuffled per tuple. The byte tables and scramble keys are the
+// `sobq` storage buffer at binding 56 (`gpu::sobol_words`, keys at
+// `QKEY_OFF`); a module-constant table made NVIDIA's compiler lose the device
+// (`gpu::sobol_binding`). `SPEC_CDF` (`qmc::Spectral`, the wavelength CDF by
+// film response) stays a module constant.
 
 const S_SOBOL: u32 = 1u;
 const S_SPECTRAL: u32 = 2u;
@@ -208,10 +214,10 @@ fn sobol(i: u32, d: u32) -> u32 {
         return reverseBits(i);
     }
     let t = (d - 1u) * 1024u;
-    return SOBOL_T[t + (i & 255u)]
-        ^ SOBOL_T[t + 256u + ((i >> 8u) & 255u)]
-        ^ SOBOL_T[t + 512u + ((i >> 16u) & 255u)]
-        ^ SOBOL_T[t + 768u + (i >> 24u)];
+    return sobq[t + (i & 255u)]
+        ^ sobq[t + 256u + ((i >> 8u) & 255u)]
+        ^ sobq[t + 512u + ((i >> 16u) & 255u)]
+        ^ sobq[t + 768u + (i >> 24u)];
 }
 
 // The path's tuple counter and pixel key.
@@ -229,7 +235,7 @@ fn draw4(rng: ptr<function, vec2<u32>>) -> vec4<f32> {
     let j = owen(q_sample, seed);
     var u = vec4<f32>(0.0);
     for (var d = 0u; d < 4u; d = d + 1u) {
-        let x = owen(sobol(j, d), qhash(seed ^ QKEY[d]));
+        let x = owen(sobol(j, d), qhash(seed ^ sobq[QKEY_OFF + d]));
         u[d] = f32(x >> 8u) * (1.0 / 16777216.0);
     }
     return u;
@@ -1757,6 +1763,26 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
         q_pixel = qhash2(px, P.seed.x ^ qhash(P.seed.y ^ P.samp.w));
         let nsamp = max(P.samp.z, 1u);
         let w = P.size.x;
+        let batched = arrayLength(&bcams) > 1u;
+        let ppc = P.size.x * P.size.y;
+        let ci = select(0u, px / ppc, batched) * 4u;
+        let lpx = select(px, px % ppc, batched);
+        // Foveation (`look::fast`): in a batch, prof.y > 0 caps the samples
+        // of pixels outside the fovea (radius guide.y, in half-heights from
+        // the centre) at prof.y, ramping to the frame's spp over 1–1.5 radii.
+        var lim = 0xffffffffu;
+        if (batched && P.prof.y > 0u) {
+            let hh = 0.5 * f32(P.size.y);
+            let dx = (f32(lpx % P.size.x) + 0.5 - 0.5 * f32(P.size.x)) / hh;
+            let dy = (f32(lpx / P.size.x) + 0.5 - hh) / hh;
+            let rf = P.guide.y;
+            let t = clamp((1.5 * rf - length(vec2<f32>(dx, dy))) / (0.5 * rf), 0.0, 1.0);
+            lim = P.prof.y + u32(round(f32(max(P.samp.y, P.prof.y) - P.prof.y) * t));
+        }
+        let c_eye = select(P.eye, bcams[min(ci, arrayLength(&bcams) - 1u)], batched);
+        let c_fwd = select(P.fwd.xyz, bcams[min(ci + 1u, arrayLength(&bcams) - 1u)].xyz, batched);
+        let c_right = select(P.right.xyz, bcams[min(ci + 2u, arrayLength(&bcams) - 1u)].xyz, batched);
+        let c_up = select(P.up.xyz, bcams[min(ci + 3u, arrayLength(&bcams) - 1u)].xyz, batched);
         let fw = f32(P.size.x);
         let fh = f32(P.size.y);
         let clampv = P.fwd.w;
@@ -1800,7 +1826,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                         atomicAdd(&wg_spec[b], u32(clamp(r * SPEC_FIX + 0.5, 0.0, 1048576.0)));
                     }
                 }
-                if (sample >= nsamp) { break; }
+                if (sample >= nsamp || P.seed.z + sample >= lim) { break; }
                 // a new path
                 let si = P.seed.z + sample;
                 sample = sample + 1u;
@@ -1818,12 +1844,12 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                         lam[k] = 380.0 + 400.0 * (v - floor(v));
                     }
                 }
-                let xs = f32(px % w) + u_cam.y;
-                let ys = f32(px / w) + u_cam.z;
-                let sx = (2.0 * xs / fw - 1.0) * P.eye.w * fw / fh;
-                let sy = (1.0 - 2.0 * ys / fh) * P.eye.w;
-                ro = P.eye.xyz;
-                rd = normalize(P.fwd.xyz + P.right.xyz * sx + P.up.xyz * sy);
+                let xs = f32(lpx % w) + u_cam.y;
+                let ys = f32(lpx / w) + u_cam.z;
+                let sx = (2.0 * xs / fw - 1.0) * c_eye.w * fw / fh;
+                let sy = (1.0 - 2.0 * ys / fh) * c_eye.w;
+                ro = c_eye.xyz;
+                rd = normalize(c_fwd + c_right * sx + c_up * sy);
                 tp = vec4<f32>(1.0);
                 q = vec4<f32>(1.0);
                 rad = vec4<f32>(0.0);
@@ -1847,7 +1873,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
             }
             iter = iter + 1u;
             if (cam_seg) {
-                let g = splat_segment(ro, rd, P.eye.w * length(P.right.xyz) * 2.0 / (fh * length(P.fwd.xyz)), 0.0, select(3.4e38, s.t, s.ok));
+                let g = splat_segment(ro, rd, c_eye.w * length(c_right) * 2.0 / (fh * length(c_fwd)), 0.0, select(3.4e38, s.t, s.ok));
                 let lh = hats(splat_linear(g));
                 for (var k = 0u; k < NW; k = k + 1u) {
                     rad[k] = rad[k] + tp[k] * lifth(lh, lam[k]) / qbar(q);
@@ -1899,7 +1925,10 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
                     for (var k = 0u; k < NW; k = k + 1u) {
                         var c = tp[k] * lifth(le, lam[k]) * wm / qbar(q);
                         if (clampv > 0.0 && bounce > 0u) { c = min(c, clampv); }
-                        rad[k] = rad[k] + c;
+                        // prof.z (`look::fast`): emitters the camera sees
+                        // directly are left out, the G-buffer pass puts them
+                        // back exactly and the filters never spread them
+                        if (P.prof.z == 0u || bounce > 0u) { rad[k] = rad[k] + c; }
                     }
                     if ((m.flags & F_LIGHT) == 0u) { alive = false; continue; }
                 }
@@ -2126,7 +2155,8 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
             ro = select(xo_dn, xo_up, above);
             rd = wi_w;
         }
-        accum[px] = accum[px] + vec4<f32>(acc, 0.0);
+        // w: samples taken (a batch's per-pixel count, for the fovea)
+        accum[px] = accum[px] + vec4<f32>(acc, select(0.0, f32(sample), batched));
     }
     if (pstats) {
         atomicAdd(&stats[3u], st_cand);
@@ -2143,7 +2173,7 @@ fn trace(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocatio
     // The frame's mean spectrum: each workgroup adds its fixed-point bins
     // to slots of its own.
     workgroupBarrier();
-    if (li < BINS) {
+    if (li < BINS && arrayLength(&bcams) <= 1u) {
         let g = (P.seed.w / 64u) + wid.x;
         spec[g * BINS + li] = spec[g * BINS + li] + f32(atomicLoad(&wg_spec[li])) / SPEC_FIX;
     }
