@@ -4388,3 +4388,53 @@ made from it.
   fails on Vulkan. The next step is then the gradient's agreement across
   backends at a fixed pose (FD gates per backend), not the fit.
 - **Anything else is reported as scored, with no attribution.**
+
+### Pose fit seed sweep: results (scored against the bar above)
+
+Runs per cell that met the bar (every φ error within ±2° and every θ
+within ±0.05):
+
+| cell | Vulkan (3090) 9069ea3 | Vulkan (3090) main | Metal (M4 Max) 9069ea3 | Metal (M4 Max) main |
+|---|---|---|---|---|
+| in context (`--vis --iters 600`) | 0/5 fails | 0/5 fails | 0/5 fails | 0/5 fails |
+| arm alone (`--control --vis --iters 300`) | 3/5 seed-sensitive | 3/5 seed-sensitive | 3/5 seed-sensitive | 4/5 converges |
+
+Load at run start:
+
+- mew: GPU utilisation 0–99% and 13.4–20.4 GiB VRAM in use by other
+  jobs; load 22–79.
+- Mac: load 14–142.
+
+The worst φ error in context was 4–106° on Vulkan and 13–82° on Metal.
+Wall time was not read.
+
+**Reading: "never converged in context."** In context fails at both
+commits on both backends, so 2f's "rose converges in context" is
+withdrawn. Its evidence was one Apple-silicon run, and on Metal the same
+mode fails 5/5 at both commits. The failure belongs to the in-context
+scene and its estimator, not to a commit.
+
+**Ruled out:**
+
+- **A regression between 9069ea3 and main.** No cell converges at
+  9069ea3 and fails at main.
+- **A backend difference.** No cell converges on Metal while failing on
+  Vulkan. Metal main scores 4/5 against Vulkan main's 3/5, and neither
+  difference meets a reading.
+
+**Arm-alone failures are seed noise, not a regression.** The earlier
+single runs were seed 0:
+
+- the 9069ea3 run that ended 4.5° off with θ 15% low;
+- the main run that "diverged" (−10°, −11°, +7°).
+
+Both are seed-0 draws. Seeds 2–4 converge to within 0.3° at both
+commits. A failing run usually leaves φ near truth but lets θ sink
+toward a lower albedo, as in Vulkan seed 1 (θ ≈ 0.6) and Metal seed 3.
+That points to the pose and albedo ambiguity in the estimator, not to
+code drift.
+
+**Next step, not taken here.** The in-context fit needs work on the
+estimator or the scene, such as more samples per iteration, a
+curriculum, or fixing θ while φ settles, rather than a bisect. That work
+is a new task and is not pre-registered here.
