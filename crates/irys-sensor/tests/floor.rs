@@ -16,9 +16,10 @@ fn level_camera_over_a_floor_splits_at_the_horizon() {
     let r = [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0];
     let t = [0.0, 0.0, 1.0];
     let img = s.render(&[Camera { r, t, lens: 0, seed: 0 }]).unwrap();
-    for v in 0..48usize {
+    // rows 24, 25 meet the floor past its 50 m edge (1 m / (1.5 / 40) = 27 m is row 26)
+    for v in (0..48usize).filter(|v| !(24..26).contains(v)) {
         let row = &img[v * 64..(v + 1) * 64];
-        let want = if (v as f64 + 0.5) > 24.0 { 204 } else { 0 };
+        let want = if v >= 26 { 204 } else { 0 };
         assert!(row.iter().all(|&p| p == want), "row {v}: {:?}", &row[..4]);
     }
 }
