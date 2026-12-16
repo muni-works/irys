@@ -1,0 +1,71 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  # The runners have no GPU. irys-diff's GPU code and tests sit behind its
+  # `gpu` feature, and irys-bench, irys-ffi and irys-splat turn that feature
+  # on, so a plain `--workspace` would compile the device tests. Every job
+  # names its packages instead.
+  CPU_PKGS: -p irys-core -p irys-light -p irys-prims -p irys-diff -p irys-tags
+
+jobs:
+  rustfmt:
+    # Advisory until the tree gets one formatting pass (≈2000 hunks today);
+    # doing it here would conflict with every open branch.
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  clippy:
+    # Errors fail the job; warnings are reported, not denied. Clippy only
+    # compiles, so the GPU crates are checked here too.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --workspace --all-targets --locked
+
+  features:
+    # irys-diff builds under every combination of `gpu` and `assets`
+    # (kosm links it without both), and irys-wasm for the browser.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo check -p irys-diff --no-default-features --all-targets --locked
+      - run: cargo check -p irys-diff --no-default-features --features gpu --all-targets --locked
+      - run: cargo check -p irys-diff --no-default-features --features assets --all-targets --locked
+      - run: cargo check -p irys-diff --no-default-features --features gpu,assets --all-targets --locked
+      - run: cargo check -p irys-wasm --target wasm32-unknown-unknown --locked
+
+  test:
+    # CPU tests, release (the path tracers are slow in debug). Includes the
+    # finite-difference gradient gates in irys-diff's phase tests.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: CPU tests (lib, integration, doc)
+        run: cargo test --release --locked $CPU_PKGS --features irys-diff/assets --no-fail-fast
