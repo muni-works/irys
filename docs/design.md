@@ -4123,3 +4123,50 @@ while mew was loaded (load average ~29 on 24 cores from other jobs); a threaded
 copy came out worse under that load and was not kept. Levers left, all on bytes:
 RGB without alpha (−17 %), depth as f16 (lossy, −17 %), or handing the consumer the
 mapped slice instead of a copy.
+
+## The sensor as the stack's strength: pre-registration (2026-12-15, before measuring)
+
+Written before any of the runs below; the numbers go in under each bar
+as measured, pass or miss.
+
+### Bars
+
+Shared config unless stated: `train_bench`, 160 × 120 stereo per env,
+fast RGB (`look::fast`, 1 spp, 2 bounces, `FastOpts::default` otherwise),
+RGB + depth every step, `set_instances` included, median of ≥ 20 steps
+after one warm-up, three runs reported. Hardware stated per row with the
+host's load average and the GPU memory other jobs held at the time.
+
+- **T2 (host), unchanged:** ≥ 10 000 env-frames/s at 512 envs, frames read
+  to host memory. Two arms, same build, run back to back: `--rgba8 2`
+  (copied out) and `--rgba8 3` (lent in place, `end_rgba8_with`; the
+  consumer touches one byte per 4 KB page). The A/B is the difference.
+- **T2d (device-resident), new:** ≥ 10 000 env-frames/s at 512 envs with
+  the frames never leaving the device: after each frame a consumer compute
+  pass (a stand-in for a trainer's first layer) reads every byte of the
+  packed colour and depth through a handle `FastRgb` exposes, and only a
+  16-byte checksum comes back. Validity: the device-held frame is
+  bit-identical to `render_rgba8`'s (a test), and the checksum matches the
+  host's over the same bytes. A pass of T2d is not a pass of T2.
+- **Quality floor for both:** env 0's relMSE ≤ 0.1 against a 1024-spp,
+  7-bounce render, reported at the measured config.
+- **4096 envs (memory):** fast RGB at 4096 envs allocates on the shared
+  3090 and runs; history ≤ 0.5 GB (it is ≈1.3 GB). Reported with
+  env-frames/s, no bar on speed.
+- **NEE across envs:** env 0's relMSE at 4096 envs within 10 % of its
+  relMSE at 64 envs (raw path, `render_cameras`, same spp and bounces);
+  it is 1.49 vs 1.00 today.
+- **Browser:** the same batch (`look::fast` or the raw batch path, stated)
+  rendering a grid of robot cameras in Chrome on WebGPU on this Mac
+  (M-series, stated), frames per second and env-frames/s from
+  `performance.now()` over ≥ 100 frames after warm-up. No bar; a number.
+
+### Comparison (filled from publications; ours from the runs above)
+
+Every row states resolution, modality, shading class and hardware.
+Shading class: **raster** (no global illumination), **RT-direct**
+(ray-traced primary + direct light/shadows), **path-traced** (multi-bounce
+global illumination, Monte Carlo). Where the published number includes
+physics, or ours excludes it, the row says so. Different scenes, GPUs and
+shading classes are not one race: the table is for scale, and the
+"not comparable" column says why a ratio would mislead.
