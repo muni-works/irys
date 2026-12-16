@@ -20,6 +20,7 @@
 //! - `--interior-spp N` (default 1): paths per pixel of the interior
 //!   estimate (CPU), independent of the 8 the image uses.
 //! - `--iters N`, `--pose-only N`, `--cam ex,ey,ez,tx,ty,tz,fov`,
+//!   `--seed k` (shift every per-iteration random stream; 0 = the published run).
 //!   `--target-only` (write `target.ppm` and `start.ppm`, then stop).
 //! - `--blur R`: coarse to fine, the pose-only phase's pose loss on R-px
 //!   box-blurred images.
@@ -217,6 +218,9 @@ fn main() {
     let mut no_curves = false;
     let mut pyramid = false;
     let mut sun: Option<[f64; 3]> = None;
+    // --seed k shifts every per-iteration random stream by k·10⁶ (0 = the
+    // published run); the target image and the start pose stay fixed.
+    let mut seed: u64 = 0;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().expect("flag value");
@@ -243,6 +247,7 @@ fn main() {
             }
             "--interior-spp" => interior_spp = val().parse().unwrap(),
             "--iters" => iters = val().parse().unwrap(),
+            "--seed" => seed = val().parse().unwrap(),
             "--pose-only" => pose_only = val().parse().unwrap(),
             "--cam" => {
                 let v: Vec<f64> = val().split(',').map(|x| x.parse().unwrap()).collect();
@@ -700,7 +705,8 @@ fn main() {
         rig.pose(&mut scene, &phi);
         g.update_geometry(&scene);
         let ti = Instant::now();
-        let seeds = (2 * it as u64, 2 * it as u64 + 1);
+        let st = it as u64 + seed * 1_000_000;
+        let seeds = (2 * st, 2 * st + 1);
         let (loss, gtheta) = g.gradient_l2(&scene, &theta, seeds);
         let img = g.last_image();
         let d_theta = ti.elapsed();
@@ -730,7 +736,7 @@ fn main() {
                 .collect()
         };
         ge.update_geometry(&scene);
-        let es = 7000 + it as u64;
+        let es = 7000 + it as u64 + seed * 1_000_000;
         let g_edge = if use_vis {
             let vb = vis::Visibility::new(&scene);
             vis::boundary_with(
@@ -770,7 +776,7 @@ fn main() {
             let spp = scene.spp;
             scene.spp = interior_spp;
             let tan = Tangents::rig(&scene, &rig, &phi);
-            let gi = interior::interior_with(&scene, &tan, &theta, 50_000 + it as u64, &d_img, sec.as_ref());
+            let gi = interior::interior_with(&scene, &tan, &theta, 50_000 + it as u64 + seed * 1_000_000, &d_img, sec.as_ref());
             scene.spp = spp;
             gi
         };
