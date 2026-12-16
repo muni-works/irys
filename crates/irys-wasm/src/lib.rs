@@ -8,10 +8,15 @@
 //! the image's variance, which pulls albedos low.
 
 use irys_core::{Bvh, Geometry, Point3, Transform};
-use irys_light::Splats;
 use irys_diff::prb::{self, Env, Kernels, L2, Loss, Opaque, Placement, Scene, Surface};
+use irys_light::Splats;
 use irys_prims::analytic::Analytic;
 use wasm_bindgen::prelude::*;
+
+#[cfg(feature = "gpu")]
+pub mod batch;
+#[cfg(all(feature = "gpu", target_arch = "wasm32"))]
+mod web;
 
 /// Rust panics reach the browser console as messages, not `unreachable`.
 #[wasm_bindgen(start)]
@@ -23,7 +28,11 @@ pub fn start() {
 fn rgba(img: &[f64]) -> Vec<u8> {
     let enc = |x: f64| {
         let x = x.clamp(0.0, 1.0);
-        let s = if x <= 0.003_130_8 { 12.92 * x } else { 1.055 * x.powf(1.0 / 2.4) - 0.055 };
+        let s = if x <= 0.003_130_8 {
+            12.92 * x
+        } else {
+            1.055 * x.powf(1.0 / 2.4) - 0.055
+        };
         (s * 255.0 + 0.5) as u8
     };
     img.chunks_exact(3)
@@ -40,7 +49,12 @@ struct Adam<const N: usize> {
 
 impl<const N: usize> Adam<N> {
     fn new(lr: f64) -> Self {
-        Self { m: [0.0; N], v: [0.0; N], t: 0, lr }
+        Self {
+            m: [0.0; N],
+            v: [0.0; N],
+            t: 0,
+            lr,
+        }
     }
     fn step(&mut self, x: &mut [f64; N], g: &[f64; N], lo: f64, hi: f64) {
         let (b1, b2) = (0.9, 0.99);
@@ -62,7 +76,13 @@ fn adjoint_seed(seed: u64) -> u64 {
 
 /// One step's frames: render and score at `seed`, replay at its adjoint
 /// seed. `(loss, image, δθ, extra)`.
-fn frame(scene: &Scene, theta: &[f64; 4], seed: u64, k: &mut Kernels, target: &[f64]) -> (f64, Vec<f64>, [f64; 4], prb::Extra) {
+fn frame(
+    scene: &Scene,
+    theta: &[f64; 4],
+    seed: u64,
+    k: &mut Kernels,
+    target: &[f64],
+) -> (f64, Vec<f64>, [f64; 4], prb::Extra) {
     let (l, _) = prb::forward(scene, theta, seed, k);
     let img = prb::image(scene, seed, &l);
     let (loss, d_img) = L2(target).eval(&img);
@@ -94,16 +114,34 @@ impl MaterialFit {
         reference.depth = 2;
         let mut kr = Kernels::for_scene(&reference, false);
         let t: [f64; 4] = std::array::from_fn(|i| truth[i]);
-        let target = prb::image(&reference, 1000, &prb::forward(&reference, &t, 1000, &mut kr).0);
+        let target = prb::image(
+            &reference,
+            1000,
+            &prb::forward(&reference, &t, 1000, &mut kr).0,
+        );
         let mut scene = Scene::new(size, size, spp);
         scene.depth = 2;
         let k = Kernels::for_scene(&scene, false);
-        MaterialFit { scene, k, target, theta: [0.7, 0.5, 0.5, 0.5], adam: Adam::new(0.06), seed: 1, image: Vec::new() }
+        MaterialFit {
+            scene,
+            k,
+            target,
+            theta: [0.7, 0.5, 0.5, 0.5],
+            adam: Adam::new(0.06),
+            seed: 1,
+            image: Vec::new(),
+        }
     }
 
     /// One Adam step. Returns the loss before it.
     pub fn step(&mut self) -> f64 {
-        let (loss, img, g, _) = frame(&self.scene, &self.theta, self.seed, &mut self.k, &self.target);
+        let (loss, img, g, _) = frame(
+            &self.scene,
+            &self.theta,
+            self.seed,
+            &mut self.k,
+            &self.target,
+        );
         // The gradient is noisy at this size: decay the step from 0.06 to
         // about 0.005 over 40 steps so the fit settles instead of orbiting.
         self.adam.lr = 0.06 * 0.94f64.powi(self.adam.t);
@@ -134,7 +172,11 @@ fn room(size: usize, spp: usize) -> Scene {
     let slab = |lo: [f64; 3], hi: [f64; 3], tint: f64| {
         let c = |k: usize| 0.5 * (lo[k] + hi[k]);
         let s = |k: usize| hi[k] - lo[k];
-        Placement::new(0, Transform::translation(c(0), c(1), c(2)).then(&Transform::scale(s(0), s(1), s(2)))).tinted(tint)
+        Placement::new(
+            0,
+            Transform::translation(c(0), c(1), c(2)).then(&Transform::scale(s(0), s(1), s(2))),
+        )
+        .tinted(tint)
     };
     let t = 0.05;
     let placements = vec![
@@ -143,12 +185,32 @@ fn room(size: usize, spp: usize) -> Scene {
         slab([-1.0 - t, 1.0, 0.0], [1.0 + t, 1.0 + t, 2.0], 1.0),
         slab([-1.0 - t, -1.0, 0.0], [-1.0, 1.0, 2.0], 0.7),
         slab([1.0, -1.0, 0.0], [1.0 + t, 1.0, 2.0], 0.7),
-        Placement::new(0, Transform::translation(-0.35, 0.3, 0.6).then(&Transform::rotation_z(0.3)).then(&Transform::scale(0.6, 0.6, 1.2))).tinted(0.9),
-        Placement::new(0, Transform::translation(0.4, -0.3, 0.3).then(&Transform::rotation_z(-0.3)).then(&Transform::scale(0.6, 0.6, 0.6))).tinted(0.9),
-        Placement::new(1, Transform::translation(0.0, 0.1, 1.995).then(&Transform::rotation_x(std::f64::consts::PI)).then(&Transform::scale(0.6, 0.5, 1.0))),
+        Placement::new(
+            0,
+            Transform::translation(-0.35, 0.3, 0.6)
+                .then(&Transform::rotation_z(0.3))
+                .then(&Transform::scale(0.6, 0.6, 1.2)),
+        )
+        .tinted(0.9),
+        Placement::new(
+            0,
+            Transform::translation(0.4, -0.3, 0.3)
+                .then(&Transform::rotation_z(-0.3))
+                .then(&Transform::scale(0.6, 0.6, 0.6)),
+        )
+        .tinted(0.9),
+        Placement::new(
+            1,
+            Transform::translation(0.0, 0.1, 1.995)
+                .then(&Transform::rotation_x(std::f64::consts::PI))
+                .then(&Transform::scale(0.6, 0.5, 1.0)),
+        ),
     ];
     let mut s = Scene::instanced(
-        vec![mesh(prb::cuboid(0.5, 0.5, 0.5), Surface::Diffuse), mesh(prb::grid_floor(1, 0.5), Surface::Emitter)],
+        vec![
+            mesh(prb::cuboid(0.5, 0.5, 0.5), Surface::Diffuse),
+            mesh(prb::grid_floor(1, 0.5), Surface::Emitter),
+        ],
         placements,
         None,
         (size, size),
@@ -161,7 +223,11 @@ fn room(size: usize, spp: usize) -> Scene {
     s.complete = true;
     s.depth = 4;
     s.emission = 12.0;
-    s.env = Env { sky: 0.0, sun_radiance: 0.0, ..Env::default() };
+    s.env = Env {
+        sky: 0.0,
+        sun_radiance: 0.0,
+        ..Env::default()
+    };
     s
 }
 
@@ -186,16 +252,34 @@ impl PaintFit {
         reference.diffuse_bands = Some([truth[0], truth[1], truth[2]]);
         let mut kr = Kernels::for_scene(&reference, false);
         let t0 = [0.3, 0.9, 0.7, 0.4];
-        let target = prb::image(&reference, 1000, &prb::forward(&reference, &t0, 1000, &mut kr).0);
+        let target = prb::image(
+            &reference,
+            1000,
+            &prb::forward(&reference, &t0, 1000, &mut kr).0,
+        );
         let mut scene = room(size, spp);
         scene.diffuse_bands = Some([0.5; 3]);
         let k = Kernels::for_scene(&scene, false);
-        PaintFit { scene, k, target, d: [0.5; 3], adam: Adam::new(0.07), seed: 1, image: Vec::new() }
+        PaintFit {
+            scene,
+            k,
+            target,
+            d: [0.5; 3],
+            adam: Adam::new(0.07),
+            seed: 1,
+            image: Vec::new(),
+        }
     }
 
     pub fn step(&mut self) -> f64 {
         self.scene.diffuse_bands = Some(self.d);
-        let (loss, img, _, ex) = frame(&self.scene, &[0.3, 0.9, 0.7, 0.4], self.seed, &mut self.k, &self.target);
+        let (loss, img, _, ex) = frame(
+            &self.scene,
+            &[0.3, 0.9, 0.7, 0.4],
+            self.seed,
+            &mut self.k,
+            &self.target,
+        );
         self.adam.step(&mut self.d, &ex.diffuse, 0.02, 0.98);
         self.seed += 1;
         self.image = img;
@@ -218,7 +302,12 @@ impl PaintFit {
 
 /// A bush of Gaussian splats on a checker floor under the sky.
 fn bush_scene(size: usize, spp: usize, cloud: Splats) -> Scene {
-    let floor = Opaque::new(prb::grid_floor(8, 6.0), Surface::Diffuse, Analytic::from_prims(Vec::new()), &[]);
+    let floor = Opaque::new(
+        prb::grid_floor(8, 6.0),
+        Surface::Diffuse,
+        Analytic::from_prims(Vec::new()),
+        &[],
+    );
     let mut p = Placement::new(0, Transform::identity());
     p.checker = true;
     let mut s = Scene::instanced(
@@ -273,12 +362,26 @@ impl SplatFit {
         let reference = bush_scene(size, target_spp, autumn(&base));
         let mut kr = Kernels::for_scene(&reference, false);
         let th = [0.3, 0.9, 0.7, 0.4];
-        let target = prb::image(&reference, 1000, &prb::forward(&reference, &th, 1000, &mut kr).0);
+        let target = prb::image(
+            &reference,
+            1000,
+            &prb::forward(&reference, &th, 1000, &mut kr).0,
+        );
         let mut scene = bush_scene(size, spp, base.clone());
         scene.splat_grad = true;
         let k = Kernels::for_scene(&scene, false);
         let n = base.len() * 4;
-        SplatFit { scene, k, target, cloud: base, m: vec![0.0; n], v: vec![0.0; n], t: 0, seed: 1, image: Vec::new() }
+        SplatFit {
+            scene,
+            k,
+            target,
+            cloud: base,
+            m: vec![0.0; n],
+            v: vec![0.0; n],
+            t: 0,
+            seed: 1,
+            image: Vec::new(),
+        }
     }
 
     /// One Adam step over all splats' DC colours and opacities.
@@ -339,7 +442,12 @@ impl RoomRender {
         scene.depth = 6;
         scene.diffuse_bands = Some([0.6, 0.55, 0.15]);
         let k = Kernels::for_scene(&scene, false);
-        RoomRender { sum: vec![0.0; size * size * 3], scene, k, frames: 0 }
+        RoomRender {
+            sum: vec![0.0; size * size * 3],
+            scene,
+            k,
+            frames: 0,
+        }
     }
 
     /// Repaint the room, `[blue, green, red]`, and start over.

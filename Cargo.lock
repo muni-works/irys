@@ -1192,9 +1192,12 @@ dependencies = [
  "console_error_panic_hook",
  "irys-core",
  "irys-diff",
+ "irys-gpu",
  "irys-light",
  "irys-prims",
+ "js-sys",
  "wasm-bindgen",
+ "wasm-bindgen-futures",
 ]
 
 [[package]]
