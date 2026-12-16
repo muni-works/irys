@@ -21,15 +21,16 @@ env:
 jobs:
   rustfmt:
     # Advisory until the tree gets one formatting pass (≈2000 hunks today);
-    # doing it here would conflict with every open branch.
+    # doing it here would conflict with every open branch. The step, not
+    # the job, may fail, so the check stays green and the diff stays in the log.
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
       - run: cargo fmt --all --check
+        continue-on-error: true
 
   clippy:
     # Errors fail the job; warnings are reported, not denied. Clippy only
