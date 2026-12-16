@@ -4272,3 +4272,40 @@ load average 22–26 on 24 cores. `train_bench --size 160x120 --fast 1 --spp
   the origin, so the f32 world-offset trap (kosm-diff-gpu note) is not it
   here. Under `look::fast` the same change gives 0.080 at 512 envs and
   0.084 at 4096.
+
+### Browser (this Mac: Apple M4 Max, Chrome 156, WebGPU "apple metal-3")
+
+**Deviation from the pre-registration, stated first:** the page does not
+run `look::fast` or the raw batch path. Both bind more storage buffers per
+compute stage (13–14) than Chrome's WebGPU adapter allows on this Mac
+(`maxStorageBuffersPerShaderStage` = 10); the pipeline fails validation
+and the frame is black. The page runs irys-gpu's WGSL integrator instead
+(`RayTracePipeline`: 1 spp, NEE + MIS over a softbox and the sky,
+GGX/Lambert, 3 bounces), one resident scene of analytic boxes (a floor and
+a walking robot) and one camera per env, one pass per env into that env's
+RGBA8 texture. Code: `crates/irys-wasm/src/batch.rs`, page
+`site/public/batch.html` (`npm --prefix site run dev`, then
+`/batch.html`), native twin `cargo run --release -p irys-wasm --features
+gpu --example batch_native -- <envs> 64 48 3`.
+
+Timing: `performance.now()` over 120 frames after 20 warm-up frames,
+`await onSubmittedWorkDone` every 4 frames, nothing read back. Each
+size run three times on a freshly loaded page, with the browser pane
+not in front.
+
+| envs × 64×48, 1 spp, 3 bounces | browser fps | env-frames/s | native Metal (same WGSL) |
+|---|---|---|---|
+| 16 | 213 | 3,400 | 138 fps, 2,200 |
+| 64 | 52.9 (52.9 / 52.9 / 52.8) | 3,390 | 35.9 fps, 2,300 |
+| 256 | 13.2 (13.2 / 13.2 / 13.1) | 3,380 | 9.0 fps, 2,300 |
+
+Env-frames/s is flat in the env count, so this tier is bound by its
+per-env pass (an encoder, a uniform upload and a submit per camera),
+not by tracing: at 64×48 each camera is 3k pixels. The browser beats
+native here, most likely because the browser's command buffers are
+cheaper to submit than wgpu-native's on Metal; not investigated. One
+dispatch for all cameras (as `look::fast` does) is the lever, and needs
+either this integrator batched or `look::fast` split under 10 storage
+buffers. Neither is done. Next to the 3090's device-resident 12–13.5k
+env-frames/s on `look::fast` (160×120 stereo, a different scene and
+size), this is a demo, not a throughput result.
