@@ -4048,3 +4048,49 @@ frame. Without point rays, every path is bit-for-bit what it was.
   right shape, but the lever is putting the sampling on the device too
   (`GpuEdges`, phase 2e, exists for one camera; it needs the per-item
   camera and rig), then the interior term (kosm's step 3).
+
+### Device edge sampling, batched (`gpu::boundary_batch_device`)
+
+Each item's `GpuEdges` records its draw, and its camera's rays (`edge_rays`), into the
+shared point-ray frame; one submit, one readback of every item's weights, one
+forward, then `gradient_at` per item. Agrees with the host-sampled
+`vis::boundary_batch` over seeds (`tests/edges_batch.rs`, |z| < 1.4).
+
+| 3090, per batch | device-sampled | host-sampled |
+|---|---|---|
+| 3 items × 4096 | 6.3 ms | 17.1 ms |
+| 16 items × 8192 | 44.0 ms | 170.4 ms |
+| 64 items × 8192 | 234.3 ms | 509.8 ms |
+
+### RGB toward 10k: the cost was the readback, not the path tracing (2026-12-15)
+
+Profiling `look::fast` on the 3090 (512 envs, 160×120 stereo; `train_bench
+--prof`, phase timers in `FastRgb::timing`) found the trace was not the
+bottleneck:
+
+- PF_* switches barely moved it: Lambert-only 464 → 373 ms, no NEE slower, 1
+  bounce 342 ms. With the readback skipped, rgb fell 464 → 198 ms; at 1 spp, 1
+  bounce, still 157 ms.
+- What remained was the f32 readback: 1024 cameras × 19,200 px × 16 B = 315 MB
+  per step, mapped (~160–210 ms with the device wait), then 65–106 ms on the host
+  converting vec4 to rgb.
+
+Lever: `FastRgb::render_rgba8(look, cams, &mut [u8], &mut [f32])`. A `pack8`
+pass writes sRGB RGBA8 and the G-buffer's distance for every chunk into one
+global buffer, read back in one map with no per-frame allocation; the separate
+depth pass goes too (the fast pass already traces DIST for the same cameras).
+Exact: colour within 0.5 LSB of `render()` sRGB-encoded, depth bit-identical to
+the sensor's (`tests/fast.rs::rgba8_is_render_encoded_with_the_sensors_distance`).
+
+| 3090, 160×120 stereo, fast | step ms | env-frames/s |
+|---|---|---|
+| 512 envs, 1 spp 2 b, f32 readback + depth pass (before) | 261 | 1,959 |
+| 512 envs, 1 spp 2 b, `render_rgba8` | 64 | **7,951** |
+| 1024 envs, 1 spp 2 b, `render_rgba8` | 133 | 7,674 |
+| 512 envs, 2 spp 4 b, `render_rgba8` | 113 | 4,518 |
+
+Short of the 10k bar (step ≤ 51 ms at 512 envs). The rest is device work
+(~40–50 ms: G-buffer, trace, filters) and the map wait, done serially each step.
+Next: double-buffer, so step N's readback overlaps step N+1's device work.
+Pre-registered bar: 10,000 env-frames/s at 512 envs, 160×120 stereo RGB + depth,
+1 spp, 2 bounces, frames identical to the synchronous path.
