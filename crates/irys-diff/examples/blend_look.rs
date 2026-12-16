@@ -123,8 +123,9 @@ fn main() {
             let spp: u32 = l.parse().unwrap();
             let mut best = f64::MAX;
             let mut img = Vec::new();
-            for r in 0..reps {
-                let f = gpu.render(&sc.camera, &Opts { spp, seed: o.seed + 1000 * spp as u64 + r as u64 * 0, ..o });
+            // every rep the same seed: timing repeats, not new samples
+            for _ in 0..reps {
+                let f = gpu.render(&sc.camera, &Opts { spp, seed: o.seed + 1000 * spp as u64, ..o });
                 if f.seconds < best {
                     best = f.seconds;
                 }
@@ -172,8 +173,8 @@ fn main() {
         return;
     }
     let mut best = None::<irys_diff::look::scene_gpu::Frame>;
+    // every rep the same seed
     for r in 0..reps {
-        o.seed += r as u64 * 0;
         let f = gpu.render(&sc.camera, &o);
         eprintln!("render {r}: {} spp in {:.2} s ({:.1} Mpaths/s)", o.spp, f.seconds, (w * h) as f64 * o.spp as f64 / f.seconds / 1e6);
         if best.as_ref().is_none_or(|b| f.seconds < b.seconds) {
