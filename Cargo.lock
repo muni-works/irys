@@ -1163,6 +1163,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "irys-sensor"
+version = "0.1.1"
+dependencies = [
+ "bytemuck",
+ "irys-core",
+ "irys-gpu",
+ "pollster",
+ "wgpu",
+]
+
+[[package]]
 name = "irys-splat"
 version = "0.1.1"
 dependencies = [

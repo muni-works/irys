@@ -14,6 +14,7 @@ members = [
     "crates/irys-recon-net",
     "crates/irys-ffi",
     "crates/irys-splat",
+    "crates/irys-sensor",
     "crates/irys-wasm",
 ]
 
