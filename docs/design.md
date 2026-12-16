@@ -4309,3 +4309,36 @@ either this integrator batched or `look::fast` split under 10 storage
 buffers. Neither is done. Next to the 3090's device-resident 12–13.5k
 env-frames/s on `look::fast` (160×120 stereo, a different scene and
 size), this is a demo, not a throughput result.
+### Pose fit on NVIDIA (rose arm, 2d/2f): bounded, not fixed
+
+Reproduced as recorded in 955ec52: `rose_fit` with `IRYS_SEC_N=4`, in
+context (`--vis --iters 600`) and arm alone (`--control --vis --iters
+300`), at 9069ea3 and at this stack's tip (1ab7ab1), Vulkan on mew's RTX
+3090 (shared, load 26–45) and Metal on an M4 Max. One run each, so the
+numbers below are single draws. Truth: φ (−25.78, +16.04, −60.16)°,
+θ (0.30, 0.86, 0.88, 0.90). Error is fitted minus truth, mean of the
+last 40 iterations.
+
+| run | in context: φ error (°) | arm alone: φ error (°) | arm alone: θ |
+|---|---|---|---|
+| 9069ea3, Vulkan | 25.1, 32.9, 74.0 | 0.05, −0.19, 4.5 | 0.24, 0.73, 0.75, 0.77 |
+| tip, Vulkan | 36.9, −35.8, 51.7 | −10.4, −11.0, 7.4 | 0.80, 0.47, 0.44, 0.42 (leaves the truth) |
+| tip, Metal | 13.0, −19.7, −23.5 | 0.02, 0.02, −0.41 | 0.30, 0.85, 0.87, 0.89 |
+
+No commit fixed it:
+
+- **In context:** the fit does not converge on either backend, at either
+  commit. 2f's "rose converges in context" was one Apple-silicon run and
+  does not reproduce: Metal at the tip lands 13–24° off.
+- **Arm alone:** the fit converges on Metal. On Vulkan it reached the
+  pose at 9069ea3 but underfit the material (θ 15 % low). At the tip it
+  diverges, with the material moving away from the truth.
+
+The bound we can state: the pose gradient is right where Metal and
+Vulkan run the same scene (the FD gates and the GPU tests pass on both).
+What differs is the trajectory of a 600-step joint pose-and-material
+fit under 1-spp noise. That is sensitive to the backend's sample streams
+and to timing on a shared GPU, and a single run cannot separate a bias
+from a bad draw. Before any claim, in either direction, this needs ≥ 5
+seeds per cell on an idle GPU. Until then the in-context fit is not a
+result on any backend.
