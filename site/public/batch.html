@@ -1,0 +1,96 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>irys: a batch of robot cameras, path-traced on WebGPU</title>
+<style>
+  body { font: 14px/1.45 system-ui, sans-serif; margin: 24px; background: #111; color: #ddd; }
+  canvas { image-rendering: pixelated; display: block; margin-top: 12px; background: #000; }
+  label { margin-right: 14px; }
+  input { width: 4.5em; }
+  #stats { font: 13px ui-monospace, monospace; white-space: pre; margin-top: 10px; }
+</style>
+</head>
+<body>
+<h1>A batch of robot cameras, path-traced in the browser</h1>
+<p>Each tile is one env's camera: a walking box robot under a softbox and the sky, path-traced
+(1 spp, NEE + MIS, GGX/Lambert, Russian roulette) by irys-gpu's WGSL integrator through WebGPU,
+one resident scene and one pass per camera. Frames stay on the GPU; the timing below reads
+nothing back, and the canvas is refreshed from an occasional readback. (irys-diff's batched
+wavefront binds 13+ storage buffers per stage; WebGPU allows 10, so the browser runs this tier.)</p>
+<div>
+  <label>envs <input id="envs" type="number" value="64" min="1"></label>
+  <label>w <input id="w" type="number" value="64"></label>
+  <label>h <input id="h" type="number" value="48"></label>
+  <label>bounces <input id="depth" type="number" value="3" min="1"></label>
+  <button id="go">run</button>
+</div>
+<div id="stats">loading…</div>
+<canvas id="c"></canvas>
+<script type="module">
+import init, { BatchSensor } from './pkg-batch/irys_batch.js';
+
+const $ = (id) => document.getElementById(id);
+const stats = $('stats');
+let running = 0;
+
+async function adapterInfo() {
+  if (!navigator.gpu) return 'no navigator.gpu';
+  const a = await navigator.gpu.requestAdapter();
+  const i = a && (a.info || (a.requestAdapterInfo && await a.requestAdapterInfo()));
+  return i ? `${i.vendor} ${i.architecture} ${i.description || ''}`.trim() : 'adapter (no info)';
+}
+
+async function run() {
+  const run_id = ++running;
+  const envs = +$('envs').value, w = +$('w').value, h = +$('h').value, depth = +$('depth').value;
+  stats.textContent = 'building scene and pipelines…';
+  const s = await BatchSensor.create(envs, w, h, depth);
+  const cols = Math.ceil(Math.sqrt(envs)), rows = Math.ceil(envs / cols), scale = 3;
+  const c = $('c'), g = c.getContext('2d');
+  c.width = cols * w; c.height = rows * h;
+  c.style.width = `${cols * w * scale / 2}px`;
+  const img = g.createImageData(cols * w, rows * h);
+  const draw = (rgba) => {
+    for (let e = 0; e < envs; e++) {
+      const tx = (e % cols) * w, ty = Math.floor(e / cols) * h;
+      for (let y = 0; y < h; y++) {
+        const src = ((e * h + y) * w) * 4, dst = ((ty + y) * cols * w + tx) * 4;
+        img.data.set(rgba.subarray(src, src + w * 4), dst);
+      }
+    }
+    g.putImageData(img, 0, 0);
+  };
+  const info = await adapterInfo();
+  let t = 0;
+  // warm-up
+  for (let i = 0; i < 20; i++) s.step((t++) / 30);
+  await s.done();
+  const N = 120;
+  const result = {};
+  while (run_id === running) {
+    const t0 = performance.now();
+    for (let i = 0; i < N; i++) {
+      s.step((t++) / 30);
+      if (i % 4 === 3) await s.done();   // keep the queue bounded
+    }
+    await s.done();
+    const ms = (performance.now() - t0) / N;
+    result.fps = 1000 / ms; result.envfps = envs * 1000 / ms;
+    stats.textContent =
+      `${info}\n${navigator.userAgent}\n` +
+      `${envs} envs × ${w}×${h}, 1 spp, ${depth} bounces + NEE, analytic boxes\n` +
+      `${result.fps.toFixed(1)} frames/s  (${ms.toFixed(2)} ms/frame over ${N} frames)\n` +
+      `${result.envfps.toFixed(0)} env-frames/s  = ${(result.envfps * w * h / 1e6).toFixed(1)} Mpix/s`;
+    window.irysBatchResult = { info, ua: navigator.userAgent, envs, w, h, depth, frames: N, ...result };
+    draw(await s.rgba());
+  }
+}
+
+await init();
+$('go').onclick = () => run().catch((e) => { stats.textContent = 'error: ' + e; });
+if (!location.search.includes('manual')) run().catch((e) => { stats.textContent = 'error: ' + e; });
+else stats.textContent = 'press run';
+</script>
+</body>
+</html>
