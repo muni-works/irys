@@ -14,7 +14,7 @@ fn level_camera_over_a_floor_splits_at_the_horizon() {
     };
     // optical x right = −y, y down = −z, z forward = +x; centre (0, 0, 1)
     let r = [0.0, -1.0, 0.0, 0.0, 0.0, -1.0, 1.0, 0.0, 0.0];
-    let t = [0.0, 0.0, 1.0];
+    let t = [0.0, 1.0, 0.0]; // −R c
     let img = s.render(&[Camera { r, t, lens: 0, seed: 0 }]).unwrap();
     // rows 24, 25 meet the floor past its 50 m edge (1 m / (1.5 / 40) = 27 m is row 26)
     for v in (0..48usize).filter(|v| !(24..26).contains(v)) {
