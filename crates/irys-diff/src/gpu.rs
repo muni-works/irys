@@ -627,7 +627,12 @@ fn pack_lights(scene: &Scene) -> Vec<[f32; 4]> {
 
 /// The device, or why there is none. Tests skip on `Err`.
 pub fn context() -> Result<&'static GpuContext, GpuError> {
-    GpuContext::init_blocking()
+    #[cfg(not(target_arch = "wasm32"))]
+    return GpuContext::init_blocking();
+    // in the browser the page awaits `GpuContext::init()` first: nothing
+    // can block on the adapter there
+    #[cfg(target_arch = "wasm32")]
+    return GpuContext::require();
 }
 
 impl GpuPrb {

@@ -35,6 +35,8 @@ pub struct Prim {
 pub const LEAF: u32 = 0x8000_0000;
 /// Triangles per leaf cluster, at most.
 pub const CLUSTER: usize = 8;
+/// A leaf's half-diagonal, at most, in multiples of its largest member's.
+pub const SPREAD: f32 = 4.0;
 
 /// The built tree, as the device reads it.
 ///
@@ -243,7 +245,16 @@ impl Tree {
         let c = [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, (lo[2] + hi[2]) * 0.5];
         let h = sub(hi, c);
         let r2 = dot(h, h);
-        if items.len() <= CLUSTER {
+        // A leaf's members are picked by energy alone, blind to distance, so
+        // a leaf never spans far more than its largest member: copies of one
+        // light in envs 40 m apart (the training batch) each get their own
+        // leaf, and the traversal's distance term then chooses between them.
+        let max_r2 = items.iter().map(|it| {
+            let h = [(it.hi[0] - it.lo[0]) * 0.5, (it.hi[1] - it.lo[1]) * 0.5, (it.hi[2] - it.lo[2]) * 0.5];
+            dot(h, h)
+        }).fold(0.0f32, f32::max);
+        let compact = items.len() == 1 || r2 <= SPREAD * SPREAD * max_r2.max(1e-12) || depth >= 20;
+        if items.len() <= CLUSTER && compact {
             let k = clusters.len() as u32;
             clusters.push([members.len() as u32, items.len() as u32]);
             for it in items.iter() {

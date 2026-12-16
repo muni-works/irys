@@ -318,6 +318,9 @@ fn main() {
             let mut tsplit = (0.0f64, 0.0f64);
             let mut depth_buf = vec![0f32; 2 * n * w * h];
             let mut buf8 = vec![0u8; if rgba8 { 2 * n * w * h * 4 } else { 0 }];
+            let mut consumer: Option<Consumer> = None;
+            let mut consumed = [0u32; 4];
+            let mut cams_last = Vec::new();
             for s in 0..steps + 1 {
                 let t = 0.05 * s as f32;
                 if s == 1 && let Some(f) = fast_rgb.as_mut() {
@@ -327,6 +330,7 @@ fn main() {
                 g.set_instances(&placements(n, t)).unwrap();
                 let t1 = Instant::now();
                 let cams = cameras(&k, n, t);
+                cams_last = cams.clone();
                 let mut depth = 0usize;
                 for c in cams.chunks(ch).filter(|_| !packed) {
                     let ta = Instant::now();
@@ -346,7 +350,15 @@ fn main() {
                 if rgb == 0 {
                     px = 2 * n * w * h * 3;
                 } else if let Some(f) = fast_rgb.as_mut() {
-                    if rgba8_mode >= 2 {
+                    if rgba8_mode == 4 {
+                        // T2d: the frame stays on the device; a consumer pass
+                        // reads every word of it, 16 bytes come back
+                        f.render_device(&g, &cams);
+                        let cs = consumer.get_or_insert_with(|| Consumer::new(ctx, f.device_frame()));
+                        consumed = cs.run(ctx);
+                        px += 2 * n * w * h * 3;
+                        depth = depth_buf.len();
+                    } else if rgba8_mode >= 2 {
                         f.begin_rgba8(&g, &cams);
                         if s > 0 && rgba8_mode == 3 {
                             // in place: the consumer reads the mapped frame
@@ -383,7 +395,20 @@ fn main() {
                     ts.push((t3 - t0).as_secs_f64());
                 }
             }
-            if rgba8_mode >= 2 && let Some(f) = fast_rgb.as_mut() {
+            if rgba8_mode == 4 && let Some(f) = fast_rgb.as_mut() {
+                // the consumer read the bytes of the frame (that they are
+                // `render_rgba8`'s is tests/fast.rs::device_frame_is_render_rgba8)
+                f.render_device(&g, &cams_last);
+                let bytes = irys_diff::look::sensor::read_buffer(ctx, f.device_frame());
+                let (a, d) = bytes.split_at(bytes.len() / 2);
+                let d: Vec<f32> = d.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+                let dev = consumer.as_ref().unwrap().run(ctx);
+                let host = Consumer::host(a, &d);
+                println!("|   T2d check: device checksum {:08x?}, host {:08x?}: {} |", dev, host, if dev == host { "equal" } else { "DIFFER" });
+                assert_eq!(dev, host, "device-held frame differs from the read-back frame");
+                std::hint::black_box(consumed);
+            }
+            if (2..4).contains(&rgba8_mode) && let Some(f) = fast_rgb.as_mut() {
                 f.end_rgba8(&g, &mut buf8, &mut depth_buf);
             }
             if let Some(f) = &fast_rgb {
@@ -515,4 +540,90 @@ fn write_ppm(p: &std::path::Path, w: usize, h: usize, rgb: &[f32]) {
         b.push((s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8);
     }
     std::fs::write(p, b).unwrap();
+}
+
+/// T2d's stand-in for a trainer reading the observation on the device: one
+/// pass over every 32-bit word of the packed frame (colour, then depth),
+/// reduced to a sum and an xor of words and of word·index; 16 bytes return.
+struct Consumer {
+    pipe: irys_gpu::wgpu::ComputePipeline,
+    group: irys_gpu::wgpu::BindGroup,
+    acc: irys_gpu::wgpu::Buffer,
+    read: irys_gpu::wgpu::Buffer,
+    words: u32,
+}
+
+impl Consumer {
+    const WGSL: &'static str = r#"
+@group(0) @binding(0) var<storage, read> frame: array<u32>;
+@group(0) @binding(1) var<storage, read_write> acc: array<atomic<u32>, 4>;
+@compute @workgroup_size(256)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>) {
+    let base = (gid.x + gid.y * nwg.x * 256u) * 16u;
+    let n = arrayLength(&frame);
+    var s = 0u; var x = 0u; var s2 = 0u; var x2 = 0u;
+    for (var k = 0u; k < 16u; k++) {
+        let i = base + k;
+        if (i < n) { let v = frame[i]; s += v; x ^= v; s2 += v * (i | 1u); x2 ^= v + i; }
+    }
+    atomicAdd(&acc[0], s); atomicXor(&acc[1], x); atomicAdd(&acc[2], s2); atomicXor(&acc[3], x2);
+}
+"#;
+
+    fn new(ctx: &irys_gpu::GpuContext, frame: &irys_gpu::wgpu::Buffer) -> Self {
+        use irys_gpu::wgpu;
+        let dev = &ctx.device;
+        let module = dev.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("consumer"), source: wgpu::ShaderSource::Wgsl(Self::WGSL.into()) });
+        let pipe = dev.create_compute_pipeline(&wgpu::ComputePipelineDescriptor { label: Some("consumer"), layout: None, module: &module, entry_point: Some("main"), compilation_options: Default::default(), cache: None });
+        let acc = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let read = dev.create_buffer(&wgpu::BufferDescriptor { label: None, size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let group = dev.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipe.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: frame.as_entire_binding() }, wgpu::BindGroupEntry { binding: 1, resource: acc.as_entire_binding() }],
+        });
+        Self { pipe, group, acc, read, words: (frame.size() / 4) as u32 }
+    }
+
+    /// One consumption of the current frame, queue-ordered after it.
+    fn run(&self, ctx: &irys_gpu::GpuContext) -> [u32; 4] {
+        use irys_gpu::wgpu;
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        enc.clear_buffer(&self.acc, 0, None);
+        {
+            let mut cp = enc.begin_compute_pass(&Default::default());
+            cp.set_pipeline(&self.pipe);
+            cp.set_bind_group(0, &self.group, &[]);
+            let groups = self.words.div_ceil(256 * 16);
+            let gx = groups.min(65535);
+            cp.dispatch_workgroups(gx, groups.div_ceil(gx), 1);
+        }
+        enc.copy_buffer_to_buffer(&self.acc, 0, &self.read, 0, 16);
+        ctx.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        let out = {
+            let m = self.read.slice(..).get_mapped_range().unwrap();
+            let w: &[u32] = bytemuck::cast_slice(&m);
+            [w[0], w[1], w[2], w[3]]
+        };
+        self.read.unmap();
+        out
+    }
+
+    /// The same reduction on the host, over read-back colour and depth.
+    fn host(colour: &[u8], dist: &[f32]) -> [u32; 4] {
+        let words = colour.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).chain(dist.iter().map(|d| d.to_bits()));
+        let mut a = [0u32; 4];
+        for (i, v) in words.enumerate() {
+            let i = i as u32;
+            a[0] = a[0].wrapping_add(v);
+            a[1] ^= v;
+            a[2] = a[2].wrapping_add(v.wrapping_mul(i | 1));
+            a[3] ^= v.wrapping_add(i);
+        }
+        a
+    }
 }

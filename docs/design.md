@@ -4139,3 +4139,170 @@ nothing: device+map (~45–51 ms) dominates, i.e. PCIe/driver contention from ot
 jobs, not our copy. The earlier 9.5k stands as the best measured; the ranking
 between modes is not settled until mew is genuinely idle. Zero-copy is kept: it is
 lossless and removes the copy from the step.
+
+## The sensor as the stack's strength: pre-registration (2026-12-15, before measuring)
+
+Written before any of the runs below; the numbers go in under each bar
+as measured, pass or miss.
+
+### Bars
+
+Shared config unless stated: `train_bench`, 160 × 120 stereo per env,
+fast RGB (`look::fast`, 1 spp, 2 bounces, `FastOpts::default` otherwise),
+RGB + depth every step, `set_instances` included, median of ≥ 20 steps
+after one warm-up, three runs reported. Hardware stated per row with the
+host's load average and the GPU memory other jobs held at the time.
+
+- **T2 (host), unchanged:** ≥ 10 000 env-frames/s at 512 envs, frames read
+  to host memory. Two arms, same build, run back to back: `--rgba8 2`
+  (copied out) and `--rgba8 3` (lent in place, `end_rgba8_with`; the
+  consumer touches one byte per 4 KB page). The A/B is the difference.
+- **T2d (device-resident), new:** ≥ 10 000 env-frames/s at 512 envs with
+  the frames never leaving the device: after each frame a consumer compute
+  pass (a stand-in for a trainer's first layer) reads every byte of the
+  packed colour and depth through a handle `FastRgb` exposes, and only a
+  16-byte checksum comes back. Validity: the device-held frame is
+  bit-identical to `render_rgba8`'s (a test), and the checksum matches the
+  host's over the same bytes. A pass of T2d is not a pass of T2.
+- **Quality floor for both:** env 0's relMSE ≤ 0.1 against a 1024-spp,
+  7-bounce render, reported at the measured config.
+- **4096 envs (memory):** fast RGB at 4096 envs allocates on the shared
+  3090 and runs; history ≤ 0.5 GB (it is ≈1.3 GB). Reported with
+  env-frames/s, no bar on speed.
+- **NEE across envs:** env 0's relMSE at 4096 envs within 10 % of its
+  relMSE at 64 envs (raw path, `render_cameras`, same spp and bounces);
+  it is 1.49 vs 1.00 today.
+- **Browser:** the same batch (`look::fast` or the raw batch path, stated)
+  rendering a grid of robot cameras in Chrome on WebGPU on this Mac
+  (M-series, stated), frames per second and env-frames/s from
+  `performance.now()` over ≥ 100 frames after warm-up. No bar; a number.
+
+### Comparison (filled from publications; ours from the runs above)
+
+Every row states resolution, modality, shading class and hardware.
+Shading class: **raster** (no global illumination), **RT-direct**
+(ray-traced primary + direct light/shadows), **path-traced** (multi-bounce
+global illumination, Monte Carlo). Where the published number includes
+physics, or ours excludes it, the row says so. Different scenes, GPUs and
+shading classes are not one race: the table is for scale, and the
+"not comparable" column says why a ratio would mislead.
+
+| system | number | resolution, batch | modality | shading class | hardware | not comparable because |
+|---|---|---|---|---|---|---|
+| **irys `look::fast`, device-resident (T2d)** | **12.2–13.5k env-frames/s** = 24–27k camera-frames/s (≈ 0.49 Gpix/s) | 160 × 120 stereo, 512 envs | RGB + depth | path-traced: 2 bounces, NEE + light tree, then temporal + à-trous | RTX 3090, shared (load ≈ 25) | our scene is ~600 triangles per env (room + 20-link robot), not millions; no physics in the timing |
+| irys `look::fast`, device-resident, 4096 envs | 11.9k env-frames/s | 160 × 120 stereo, 4096 envs | RGB + depth | same | same | same |
+| irys `look::fast`, read to host (T2) | 8.8–9.1k env-frames/s (one run 5.0k) | 160 × 120 stereo, 512 envs | RGB + depth to host memory | same | same | same, plus the host copy |
+| irys depth (T1, recorded above) | 12.3–18.9k env-frames/s | 160 × 120 stereo, 4096 envs | depth to host | ray-cast, primary visibility | same | same |
+| Madrona `btrace` (Rosenzweig et al., SIGGRAPH Asia 2024, Fig. 1 / §5.2) | ~25k frames/s on HSSD; > 100k on simple scenes; ≈ 100k at 128² on a 4090 | 128 × 128 (also 64², 256²), 1024 envs | RGB | ray-traced primary visibility, Blinn-Phong, no shadows or GI stated | H100, RTX 4090 | different scenes (HSSD: 7.4M triangles); no indirect light; renderer only |
+| Madrona `brast` (same paper, Table 1) | 1,056k frames/s (Hide & Seek), 111k (MJX Barkour depth) | 64 × 64 | RGB; depth | raster, Phong | not stated in Table 1 | raster; tiny frames |
+| MuJoCo Playground + Madrona ray tracer (arXiv 2502.08844, §IV-D1) | ≈ 403k (Cartpole) and 37k (Franka pick-cube) steps/s | single camera; 64 × 64 for the Franka policy | RGB | ray-traced with lighting, shadows, textures (direct light) | not stated in the text | **includes physics**; direct light only |
+| ManiSkill3 (arXiv 2410.00425, abstract, Figs. 2, 4) | "30,000+ FPS" sim + render; per-point values only in plots | 128 × 128 (Fig. 4) | RGB + depth + segmentation | raster (SAPIEN) | not named for the rendering figures | **includes physics**; raster |
+| Isaac Lab tiled camera (arXiv 2511.04831, §4.2.1, Fig. 17) | no number in the text (plots only); scales to "several thousand environments" | varies | RGB / depth | RTX real-time | RTX Pro 6000 | no published figure to put in a ratio |
+
+No published system reports batched **path-traced** (multi-bounce, Monte
+Carlo) rendering for RL that we could find, nor any batched sensor of these
+off CUDA: Madrona's renderers and Isaac's are CUDA/RTX, ManiSkill3's is
+Vulkan raster through SAPIEN. A search is weak evidence of absence; say "we
+found none", not "none exist". What the table supports: at a comparable
+pixel rate to Madrona's ray tracer on a real-scene benchmark (≈ 0.4–0.5
+Gpix/s), irys traces two bounces of global illumination on an older, shared
+GPU, through wgpu (Vulkan here, Metal on a Mac). What it does not support:
+a ratio between rows. Scenes, GPUs, physics and shading all differ.
+
+### Results against the bars (mew's RTX 3090, Vulkan, driver 580.196)
+
+**For training, the number is the device-resident one: 12.2–13.5k
+env-frames/s at 512 envs, 11.9k at 4096** (160 × 120 stereo, path-traced RGB
++ depth, relMSE 0.08), with frames handed to a consumer on the GPU and never
+mapped (T2d, met). **The to-host bar (T2, 10k) is not met**: best 9.1k here,
+9.5k earlier. What's left of that step is the map wait: device+map is 14–54
+ms/step under other jobs' PCIe and driver contention, not our copy. Zero-copy
+does not help (a negative, below and in the A/B above). The other misses are
+recorded as measured: NEE across envs (4–5× better, still outside ±10 %) and
+history memory (629 MB against 0.5 GB).
+
+Shared GPU at the time: 6.4 GB of 24.6 GB held by other jobs; the host's
+load average 22–26 on 24 cores. `train_bench --size 160x120 --fast 1 --spp
+1 --bounces 2 --steps 20`, three runs in turn (2, 3, 4, 2, 3, 4, …).
+
+| arm (512 envs) | run 1 | run 2 | run 3 | verdict |
+|---|---|---|---|---|
+| `--rgba8 2`, read to host, copied out | 9,126 | 8,792 | 4,951 | **T2 missed** (best 9.1k) |
+| `--rgba8 3`, read to host, lent in place | 4,978 | 4,942 | 4,927 | slower than copying |
+| `--rgba8 4`, held on the device, consumer pass | 12,238 | 12,686 | 13,485 | **T2d met** |
+
+- **The zero-copy A/B is a negative.** Reading the mapped slot in place
+  (`end_rgba8_with`) makes the step about 2× slower than copying it out:
+  device+map rises from 14–48 to 50–54 ms/step while the host copy falls.
+  On this driver the readback memory is mapped uncached, so reads from it
+  are slow, and the slot stays mapped for longer. `end_rgba8_with` stays
+  as an API. It is not the lever.
+- **T2d validity.** Every run's last frame was checked: the consumer's
+  device checksum equals the host's over the same bytes, read back from
+  `device_frame` (`[d88835ca, 02ddb14c, eeed361a, fa8fe558]` all three
+  runs). `tests/fast.rs::device_frame_is_render_rgba8` shows the
+  device-held frame is bit-identical to `render_rgba8`'s over 3 moving
+  frames (passes on the 3090). The consumer waits for its 16 bytes every
+  step, so the T2d step includes a device round trip.
+- **Quality floor met:** env 0 relMSE 0.080 against 1024 spp and 7 bounces
+  (0.016 at the same bounces; 0.069 of it is the 2-bounce truncation).
+- **4096 envs now run.** The history is one global copy plus a chunk's
+  worth, copied back per chunk, instead of two global copies; frames are
+  unchanged (`fast.rs` 7/7). T2d **11,877** env-frames/s, host 9,016,
+  relMSE 0.084. **The ≤ 0.5 GB history bar is missed**: by buffer sizes it
+  is 8,192 cameras × 4,800 trace pixels × 16 B = 629 MB, plus 33 MB per
+  chunk. Getting under 0.5 GB means packing the record below 16 B
+  (RGB9E5, 8-bit normals), which is not done.
+- **NEE across envs, missed but much improved.** The light tree's leaves
+  held up to 8 emitter triangles, picked by energy alone. A 2-triangle
+  ceiling light per env therefore shared a leaf with 3 other envs' lights,
+  so about ¾ of light samples went to rooms 40 m+ away. Leaves now span at
+  most 4× their largest member (`light_tree::SPREAD`). Raw batched path,
+  1 spp, 2 bounces, env 0 relMSE against 1024 spp, 7 bounces:
+
+  | | 64 envs | 4096 envs | ratio |
+  |---|---|---|---|
+  | before (38c7fa0) | 0.999 | 1.489 | 1.49 |
+  | after | 0.206 | 0.366 | 1.78 |
+  | rgb ms/step, before → after | 36 → 65 | 2,647 → 3,222 | |
+
+  Error is 4–5× lower at both sizes and about 2.7× better at equal time
+  (64 envs). The bar ("4096 within 10 % of 64") is still missed. The
+  remaining spread is the tree's own far-field importance. Env 0 sits at
+  the origin, so the f32 world-offset trap (kosm-diff-gpu note) is not it
+  here. Under `look::fast` the same change gives 0.080 at 512 envs and
+  0.084 at 4096.
+
+### Pose fit on NVIDIA (rose arm, 2d/2f): bounded, not fixed
+
+Reproduced as recorded in 955ec52: `rose_fit` with `IRYS_SEC_N=4`, in
+context (`--vis --iters 600`) and arm alone (`--control --vis --iters
+300`), at 9069ea3 and at this stack's tip (1ab7ab1), Vulkan on mew's RTX
+3090 (shared, load 26–45) and Metal on an M4 Max. One run each, so the
+numbers below are single draws. Truth: φ (−25.78, +16.04, −60.16)°,
+θ (0.30, 0.86, 0.88, 0.90). Error is fitted minus truth, mean of the
+last 40 iterations.
+
+| run | in context: φ error (°) | arm alone: φ error (°) | arm alone: θ |
+|---|---|---|---|
+| 9069ea3, Vulkan | 25.1, 32.9, 74.0 | 0.05, −0.19, 4.5 | 0.24, 0.73, 0.75, 0.77 |
+| tip, Vulkan | 36.9, −35.8, 51.7 | −10.4, −11.0, 7.4 | 0.80, 0.47, 0.44, 0.42 (leaves the truth) |
+| tip, Metal | 13.0, −19.7, −23.5 | 0.02, 0.02, −0.41 | 0.30, 0.85, 0.87, 0.89 |
+
+No commit fixed it:
+
+- **In context:** the fit does not converge on either backend, at either
+  commit. 2f's "rose converges in context" was one Apple-silicon run and
+  does not reproduce: Metal at the tip lands 13–24° off.
+- **Arm alone:** the fit converges on Metal. On Vulkan it reached the
+  pose at 9069ea3 but underfit the material (θ 15 % low). At the tip it
+  diverges, with the material moving away from the truth.
+
+The bound we can state: the pose gradient is right where Metal and
+Vulkan run the same scene (the FD gates and the GPU tests pass on both).
+What differs is the trajectory of a 600-step joint pose-and-material
+fit under 1-spp noise. That is sensitive to the backend's sample streams
+and to timing on a shared GPU, and a single run cannot separate a bias
+from a bad draw. Before any claim, in either direction, this needs ≥ 5
+seeds per cell on an idle GPU. Until then the in-context fit is not a
+result on any backend.

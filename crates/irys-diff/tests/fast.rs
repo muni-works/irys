@@ -308,3 +308,55 @@ fn begin_end_in_flight_is_render_rgba8() {
         assert!(a.1 == b.1, "frame {t}: distance differs");
     }
 }
+
+/// `render_device` leaves on the device, in `device_frame`, exactly the
+/// bytes `render_rgba8` returns: colour words, then distances, frame by
+/// frame with the scene moving.
+#[test]
+fn device_frame_is_render_rgba8() {
+    use irys_gpu::wgpu;
+    let Some(ctx) = gpu() else { return };
+    let base = scene(3);
+    let mut g = GpuLook::new(ctx, &base).unwrap();
+    let c = cams(3);
+    let moved = |t: f32| -> Vec<Instance> {
+        base.instances.iter().enumerate().map(|(i, x)| {
+            let mut x = x.clone();
+            if i >= 6 && i % 2 == 0 {
+                x.xf[0][3] += 0.2 * t;
+            }
+            x
+        }).collect()
+    };
+    let (w, h) = g.size();
+    let px = c.len() * w * h;
+    let o = FastOpts { exposure: None, ..FastOpts::default() };
+    let mut sync = FastRgb::new(&g, c.len(), o);
+    let mut dev = FastRgb::new(&g, c.len(), o);
+    let read = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None,
+        size: (px * 8) as u64,
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    for t in 0..3 {
+        g.set_instances(&moved(t as f32)).unwrap();
+        let (mut a, mut d) = (vec![0u8; px * 4], vec![0f32; px]);
+        sync.render_rgba8(&g, &c, &mut a, &mut d);
+        dev.render_device(&g, &c);
+        let mut enc = ctx.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(dev.device_frame(), 0, &read, 0, (px * 8) as u64);
+        ctx.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        read.slice(..).map_async(wgpu::MapMode::Read, move |r| tx.send(r).unwrap());
+        ctx.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        rx.recv().unwrap().unwrap();
+        {
+            let m = read.slice(..).get_mapped_range().unwrap();
+            assert!(m[..px * 4] == a[..], "frame {t}: colour differs");
+            let dd: &[f32] = bytemuck::cast_slice(&m[px * 4..]);
+            assert!(dd.iter().zip(&d).all(|(x, y)| x.to_bits() == y.to_bits()), "frame {t}: distance differs");
+        }
+        read.unmap();
+    }
+}
