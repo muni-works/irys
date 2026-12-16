@@ -274,7 +274,9 @@ fn main() {
     // scene.wgsl's PF_* switches, for profiling the trace (0: normal)
     let prof_bits: u32 = a.num("prof", 0);
     // fast RGB read back as sRGB RGBA8 (the training loop's observation)
-    let rgba8 = a.num::<u32>("rgba8", 0) > 0;
+    // 2: pipelined, step N begun before step N-1 is read (two frames in flight)
+    let rgba8_mode = a.num::<u32>("rgba8", 0);
+    let rgba8 = rgba8_mode > 0;
     // --rgb 0: the depth pass only (the path tracer's pipeline is never built)
     let rgb: u32 = a.num("rgb", 1);
     let ctx = irys_diff::gpu::context().expect("gpu");
@@ -344,7 +346,14 @@ fn main() {
                 if rgb == 0 {
                     px = 2 * n * w * h * 3;
                 } else if let Some(f) = fast_rgb.as_mut() {
-                    if rgba8 {
+                    if rgba8_mode == 2 {
+                        f.begin_rgba8(&g, &cams);
+                        if s > 0 {
+                            f.end_rgba8(&g, &mut buf8, &mut depth_buf);
+                        }
+                        px += buf8.len() / 4 * 3;
+                        depth = depth_buf.len();
+                    } else if rgba8 {
                         // depth comes back with the colour: no depth pass
                         f.render_rgba8(&g, &cams, &mut buf8, &mut depth_buf);
                         px += buf8.len() / 4 * 3;
@@ -368,6 +377,9 @@ fn main() {
                     tr.push((t3 - t2).as_secs_f64());
                     ts.push((t3 - t0).as_secs_f64());
                 }
+            }
+            if rgba8_mode == 2 && let Some(f) = fast_rgb.as_mut() {
+                f.end_rgba8(&g, &mut buf8, &mut depth_buf);
             }
             if let Some(f) = &fast_rgb {
                 let k = 1e3 / steps.max(1) as f64;

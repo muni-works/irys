@@ -93,7 +93,11 @@ impl GpuLook {
         // The build is waited on before anything traces: wgpu 30's Metal
         // backend places no barrier between an acceleration-structure build
         // and the work that reads it (design.md, "Speed", device facts).
-        ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
+        // Vulkan's does, and there the wait would drain frames still in
+        // flight (`FastRgb::begin_rgba8`), so it is Metal's alone.
+        if ctx.device.adapter_info().backend == wgpu::Backend::Metal {
+            ctx.device.poll(wgpu::PollType::wait_indefinitely()).expect("device lost");
+        }
         s.instances = instances.to_vec();
         Ok(t0.elapsed().as_secs_f64())
     }

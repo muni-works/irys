@@ -255,3 +255,56 @@ fn rgba8_is_render_encoded_with_the_sensors_distance() {
     let d = Sensor::new(&g, (w, h), c.len()).render(&c, aov::DIST).dist.unwrap();
     assert_eq!(d, dist, "the distance is the sensor's");
 }
+
+/// Two frames in flight (`begin_rgba8` / `end_rgba8`), the scene moving
+/// between them, give the synchronous path's frames bit for bit.
+#[test]
+fn begin_end_in_flight_is_render_rgba8() {
+    let Some(ctx) = gpu() else { return };
+    let base = scene(3);
+    let mut g = GpuLook::new(ctx, &base).unwrap();
+    let c = cams(3);
+    let moved = |t: f32| -> Vec<Instance> {
+        base.instances.iter().enumerate().map(|(i, x)| {
+            let mut x = x.clone();
+            if i >= 6 && i % 2 == 0 {
+                x.xf[0][3] += 0.2 * t;
+                x.xf[1][3] += 0.1 * t;
+            }
+            x
+        }).collect()
+    };
+    let (w, h) = g.size();
+    let px = c.len() * w * h;
+    let o = FastOpts { exposure: None, ..FastOpts::default() };
+    let frames = 4;
+    let mut sync = FastRgb::new(&g, c.len(), o);
+    let mut want = Vec::new();
+    for t in 0..frames {
+        g.set_instances(&moved(t as f32)).unwrap();
+        let (mut a, mut d) = (vec![0u8; px * 4], vec![0f32; px]);
+        sync.render_rgba8(&g, &c, &mut a, &mut d);
+        want.push((a, d));
+    }
+    let mut asy = FastRgb::new(&g, c.len(), o);
+    let mut got = Vec::new();
+    let mut end = |f: &mut FastRgb, g: &GpuLook, got: &mut Vec<(Vec<u8>, Vec<f32>)>| {
+        let (mut a, mut d) = (vec![0u8; px * 4], vec![0f32; px]);
+        f.end_rgba8(g, &mut a, &mut d);
+        got.push((a, d));
+    };
+    for t in 0..frames {
+        g.set_instances(&moved(t as f32)).unwrap();
+        asy.begin_rgba8(&g, &c);
+        if t > 0 {
+            end(&mut asy, &g, &mut got);
+        }
+    }
+    end(&mut asy, &g, &mut got);
+    assert_eq!(got.len(), frames);
+    assert!(want[0].0 != want[frames - 1].0, "the scene moved");
+    for (t, (a, b)) in want.iter().zip(&got).enumerate() {
+        assert!(a.0 == b.0, "frame {t}: colour differs");
+        assert!(a.1 == b.1, "frame {t}: distance differs");
+    }
+}

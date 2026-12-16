@@ -4094,3 +4094,32 @@ Short of the 10k bar (step ≤ 51 ms at 512 envs). The rest is device work
 Next: double-buffer, so step N's readback overlaps step N+1's device work.
 Pre-registered bar: 10,000 env-frames/s at 512 envs, 160×120 stereo RGB + depth,
 1 spp, 2 bounces, frames identical to the synchronous path.
+
+### Two frames in flight (`FastRgb::begin_rgba8` / `end_rgba8`)
+
+`render_rgba8` split in two: `begin` records and submits a frame and maps its
+readback slot asynchronously (two slots), `end` waits for the oldest and copies it
+out. Scene and camera changes between them are queue-ordered, so each frame is the
+state at its `begin`; `tests/fast.rs::begin_end_in_flight_is_render_rgba8` checks
+four frames, the scene moving between them, bit for bit against the synchronous
+path (Metal and Vulkan). For RL: step N renders while N−1 is read, i.e. two env
+groups alternating, or a one-step observation lag.
+
+`set_instances` waited for the whole device after every TLAS build (a workaround
+for Metal's missing barrier after an acceleration-structure build), which drained
+the frame in flight every step. The wait is now Metal's alone; on Vulkan wgpu
+places the barrier.
+
+| 3090, 512 envs, 160×120 stereo RGB + depth, 1 spp 2 b | step ms | env-frames/s |
+|---|---|---|
+| `render_rgba8` (synchronous) | 64 | 8,001 |
+| `begin`/`end`, pipelined (2 of 3 runs; the third 8,228) | 54 | **9,553**, 9,529 |
+
+**The 10k bar is not met: 9.5k.** With every render pass skipped the pipelined step
+is still ~40 ms (`IRYS_FAST_SKIP`, not committed): the render is ~13 ms of the
+step, the rest is moving 235 MB of colour + depth per step to the host and copying
+it out (copy 14 ms alone, ~38 ms with the device writing the other slot). Measured
+while mew was loaded (load average ~29 on 24 cores from other jobs); a threaded
+copy came out worse under that load and was not kept. Levers left, all on bytes:
+RGB without alpha (−17 %), depth as f16 (lossy, −17 %), or handing the consumer the
+mapped slice instead of a copy.
