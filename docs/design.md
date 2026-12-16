@@ -4123,3 +4123,19 @@ while mew was loaded (load average ~29 on 24 cores from other jobs); a threaded
 copy came out worse under that load and was not kept. Levers left, all on bytes:
 RGB without alpha (−17 %), depth as f16 (lossy, −17 %), or handing the consumer the
 mapped slice instead of a copy.
+
+**Zero-copy (`end_rgba8_with`, `train_bench --rgba8 3`).** The consumer gets the
+mapped slices in place; host copy drops 15 → 2.4 ms/step. Re-measured (3 runs each,
+30 steps, load average still 10–20 with 91 sessions on mew, so not quiet):
+
+| same box, later | step ms | env-frames/s |
+|---|---|---|
+| synchronous | 71–74 | 6,956–7,157 |
+| pipelined, copy | 94–99 | 5,168–5,403 |
+| pipelined, zero-copy | 103 | 4,958–4,986 |
+
+Under this load the pipelined paths lose to synchronous and zero-copy gains
+nothing: device+map (~45–51 ms) dominates, i.e. PCIe/driver contention from other
+jobs, not our copy. The earlier 9.5k stands as the best measured; the ranking
+between modes is not settled until mew is genuinely idle. Zero-copy is kept: it is
+lossless and removes the copy from the step.
