@@ -202,7 +202,7 @@ impl FastRgb {
     /// One frame of all `n` cameras: linear Rec.709 (scaled by the
     /// adaptation, if on), camera-major, `w · h · 3` per camera.
     pub fn render(&mut self, look: &GpuLook, cams: &[Camera]) -> Vec<f32> {
-        self.run(look, cams, false)
+        self.run(look, cams, Out::F32)
     }
 
     /// [`render`](Self::render) as a training loop takes an observation:
@@ -226,7 +226,7 @@ impl FastRgb {
     /// them are queue-ordered, so each frame sees the state at its `begin`);
     /// the frames are those `render_rgba8` returns, bit for bit.
     pub fn begin_rgba8(&mut self, look: &GpuLook, cams: &[Camera]) {
-        let _ = self.run(look, cams, true);
+        let _ = self.run(look, cams, Out::Read);
     }
 
     /// The oldest frame [`begin_rgba8`](Self::begin_rgba8) submitted,
@@ -273,7 +273,28 @@ impl FastRgb {
         r
     }
 
-    fn run(&mut self, look: &GpuLook, cams: &[Camera], packed: bool) -> Vec<f32> {
+    /// One frame of all cameras packed as [`render_rgba8`](Self::render_rgba8)
+    /// packs it, left on the device: nothing is read back. The frame is
+    /// [`device_frame`](Self::device_frame) once this returns, in queue
+    /// order: work the caller submits to the same queue afterwards sees it,
+    /// and the next `render_device` (or `begin_rgba8`) overwrites it only
+    /// after that work. Bit for bit the frame `render_rgba8` returns.
+    pub fn render_device(&mut self, look: &GpuLook, cams: &[Camera]) {
+        let _ = self.run(look, cams, Out::Device);
+    }
+
+    /// The last frame packed on the device, for a consumer on the same
+    /// device (a trainer's first layer) to read without a readback.
+    /// Layout, camera-major, `fp = w · h` pixels per camera, `n` cameras:
+    /// `n · fp` sRGB RGBA8 words (`unpack4x8unorm`, alpha 1), then `n · fp`
+    /// distances as f32 bits (metres along the ray, `aov::DIST`).
+    /// Usage: STORAGE | COPY_SRC | COPY_DST.
+    pub fn device_frame(&self) -> &wgpu::Buffer {
+        &self.packed
+    }
+
+    fn run(&mut self, look: &GpuLook, cams: &[Camera], out: Out) -> Vec<f32> {
+        let packed = out != Out::F32;
         assert_eq!(cams.len(), self.n, "FastRgb renders the cameras it was built for");
         let ctx = look.ctx();
         let (dev, q) = (&ctx.device, &ctx.queue);
@@ -368,7 +389,9 @@ impl FastRgb {
             }
             if packed {
                 pass(&mut enc, 4, 0, flags, (m * fp).div_ceil(64) as u32);
-                if first + m == self.n {
+                if first + m == self.n && out == Out::Device {
+                    q.submit([enc.finish()]);
+                } else if first + m == self.n {
                     // every chunk packed: into this frame's readback slot,
                     // mapped asynchronously; `end_rgba8` waits for it
                     let slot = (self.frame % 2) as usize;
@@ -402,6 +425,16 @@ impl FastRgb {
         self.frame += 1;
         rgb
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Out {
+    /// linear f32 RGB to the host
+    F32,
+    /// packed, into a readback slot mapped asynchronously
+    Read,
+    /// packed, left on the device
+    Device,
 }
 
 fn map_read_part(ctx: &irys_gpu::GpuContext, buf: &wgpu::Buffer, bytes: u64) -> Vec<u8> {

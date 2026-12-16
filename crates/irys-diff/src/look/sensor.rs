@@ -430,3 +430,18 @@ pub(crate) fn map_read(ctx: &GpuContext, staging: &wgpu::Buffer) -> Vec<u8> {
     staging.unmap();
     out
 }
+
+/// A device buffer's contents on the host (through a staging copy, queue
+/// ordered after work already submitted). For checks, not hot paths.
+pub fn read_buffer(ctx: &GpuContext, buf: &wgpu::Buffer) -> Vec<u8> {
+    let staging = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("read_buffer"),
+        size: buf.size(),
+        usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let mut enc = ctx.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("read_buffer") });
+    enc.copy_buffer_to_buffer(buf, 0, &staging, 0, buf.size());
+    ctx.queue.submit([enc.finish()]);
+    map_read(ctx, &staging)
+}
