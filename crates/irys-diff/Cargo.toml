@@ -127,3 +127,15 @@ required-features = ["gpu", "assets"]
 [[example]]
 name = "m1_bench"
 required-features = ["gpu", "assets"]
+
+[[example]]
+name = "look_profile"
+required-features = ["gpu", "assets"]
+
+[[example]]
+name = "paper_hero"
+required-features = ["gpu", "assets"]
+
+[[example]]
+name = "train_bench"
+required-features = ["gpu", "assets"]
