@@ -170,8 +170,11 @@ impl FastRgb {
             params: mk("look fast params", SLOT * SLOTS, wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST),
             albedo,
             cams: [0, 1].map(|_| mk("look fast cameras", nn * 64, st)),
-            hist: [0, 1].map(|_| mk("look fast history", nn * tp * 8, st)),
-            hg: [0, 1].map(|_| mk("look fast history g", nn * tp * 8, st)),
+            // one global history (read as last frame's) and a chunk's worth
+            // written this frame, copied back once the chunk is done: a
+            // chunk's cameras read only their own history
+            hist: [mk("look fast history", nn * tp * 8, st), mk("look fast history, chunk", chunk as u64 * tp * 8, st)],
+            hg: [mk("look fast history g", nn * tp * 8, st), mk("look fast history g, chunk", chunk as u64 * tp * 8, st)],
             tmp: [0, 1].map(|_| mk("look fast filter", chunk as u64 * tp * 16, st)),
             out: mk("look fast out", chunk as u64 * fp * 16, st),
             read: mk("look fast readback", chunk as u64 * fp * 16, wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST),
@@ -338,10 +341,10 @@ impl FastRgb {
                 (5, &self.albedo),
                 (6, &self.cams[cur]),
                 (7, &self.cams[prev]),
-                (8, &self.hist[prev]),
-                (9, &self.hist[cur]),
-                (10, &self.hg[prev]),
-                (11, &self.hg[cur]),
+                (8, &self.hist[0]),
+                (9, &self.hist[1]),
+                (10, &self.hg[0]),
+                (11, &self.hg[1]),
                 (12, &self.tmp[0]),
                 (13, &self.tmp[1]),
                 (14, &self.out),
@@ -387,6 +390,12 @@ impl FastRgb {
             if self.o.exposure.is_some() {
                 pass(&mut enc, 3, 0, flags, m as u32);
             }
+            // this chunk's history becomes the global one (every pass that
+            // reads the old one has run)
+            let hb = (m * tp * 8) as u64;
+            let ho = (first * tp * 8) as u64;
+            enc.copy_buffer_to_buffer(&self.hist[1], 0, &self.hist[0], ho, hb);
+            enc.copy_buffer_to_buffer(&self.hg[1], 0, &self.hg[0], ho, hb);
             if packed {
                 pass(&mut enc, 4, 0, flags, (m * fp).div_ceil(64) as u32);
                 if first + m == self.n && out == Out::Device {

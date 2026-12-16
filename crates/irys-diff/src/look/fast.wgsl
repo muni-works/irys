@@ -31,9 +31,9 @@ const MISS_MAT: u32 = 0xffffffffu;
 @group(0) @binding(6) var<storage, read> cams: array<vec4<f32>>;     // global: eye + tan_half, fwd, right, up
 @group(0) @binding(7) var<storage, read> pcams: array<vec4<f32>>;    // last frame's
 @group(0) @binding(8) var<storage, read> hprev: array<vec2<u32>>;    // global, trace res: rg, (b, n) as f16
-@group(0) @binding(9) var<storage, read_write> hcur: array<vec2<u32>>;
+@group(0) @binding(9) var<storage, read_write> hcur: array<vec2<u32>>;    // this chunk's, copied into hprev's buffer after it
 @group(0) @binding(10) var<storage, read> gprev: array<vec2<u32>>;   // global, trace res: (dist, luminance² mean) f16, oct normal
-@group(0) @binding(11) var<storage, read_write> gcur: array<vec2<u32>>;
+@group(0) @binding(11) var<storage, read_write> gcur: array<vec2<u32>>;    // this chunk's, likewise
 @group(0) @binding(12) var<storage, read_write> ta: array<vec4<f32>>; // chunk, trace res
 @group(0) @binding(13) var<storage, read_write> tb: array<vec4<f32>>;
 @group(0) @binding(14) var<storage, read_write> outp: array<vec4<f32>>; // chunk, full res
@@ -182,8 +182,8 @@ fn resolve(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroup
             }
         }
     }
-    hcur[gc * tp + p] = pack_h(h, n);
-    gcur[gc * tp + p] = vec2<u32>(pack2x16float(vec2<f32>(d, min(m2, 65000.0))), nrm);
+    hcur[i] = pack_h(h, n);
+    gcur[i] = vec2<u32>(pack2x16float(vec2<f32>(d, min(m2, 65000.0))), nrm);
     ta[i] = vec4<f32>(h, n);
 }
 
@@ -203,7 +203,7 @@ fn atrous(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgroups
     let y = i32(p / F.size.z);
     let s = i32(F.info.z);
     let from_b = (F.info.w & FL_TB) != 0u;
-    let gb = (F.info.y + c) * tp;
+    let gb = c * tp; // gcur is chunk-local
     let src0 = select(ta[i], tb[i], from_b);
     let g0 = gcur[gb + p];
     let d0 = gd(g0);
@@ -285,7 +285,7 @@ fn upsample(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(num_workgrou
     let r = F.size.x / F.size.z;
     // the à-trous output is in ta after an even number of passes, else tb
     let in_b = (F.info.w & FL_TB) != 0u;
-    let gb = (F.info.y + c) * tp;
+    let gb = c * tp; // gcur is chunk-local
     var f = vec3<f32>(0.0);
     if (r == 1u) {
         f = select(ta[c * tp + p], tb[c * tp + p], in_b).xyz;
