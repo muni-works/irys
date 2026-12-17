@@ -393,7 +393,15 @@ fn main() {
                 let e = ((img[i] - target[i]) as f64).powi(2) / npx_of();
                 if tmask[i] + pm[i] > 0.0 { on += e } else { off += e }
             }
-            eprintln!("line t {t:+.3}  mse {:.4e}  arm {on:.4e}  rest {off:.4e}", on + off);
+            let bl: Vec<String> = [4usize, 8, 16]
+                .iter()
+                .map(|&rad| {
+                    let (bi, bt) = (blur(&img, rad), blur(&target, rad));
+                    let lb = bi.iter().zip(&bt).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / npx_of();
+                    format!("blur{rad} {lb:.4e}")
+                })
+                .collect();
+            eprintln!("line t {t:+.3}  mse {:.4e}  arm {on:.4e}  rest {off:.4e}  {}", on + off, bl.join("  "));
         }
         return;
     }
