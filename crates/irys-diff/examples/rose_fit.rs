@@ -408,7 +408,7 @@ fn main() {
     if std::env::var("SCAN").is_ok() {
         // The loss along the elbow alone (pitch and roll at truth, θ at
         // truth): is there a minimum short of the truth?
-        for k in 0..=14 {
+        for k in 0..=22 {
             let e = (-80.0 + 5.0 * k as f64).to_radians();
             let p = [truth_phi[0], truth_phi[1], e];
             rig.pose(&mut reference, &p);
