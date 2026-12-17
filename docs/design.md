@@ -4522,3 +4522,17 @@ lower than cell 3 on the same seeds.
 
 **Metal:** a single confirmation run, cell 1 at seed 5, on the M4 Max.
 It is stated as one run, or skipped and said so.
+
+### In-context pose fit fix: results (pre-registered sweep, failed)
+
+Head a2ab583, mew RTX 3090 (Vulkan), shared GPU (13.4–15.8 GiB VRAM used by others, util 0–97 %, load 1.3–20). Two lanes ran concurrently. Seeds 5..9, bar ±2° φ and ±0.05 θ.
+
+| cell | 5 | 6 | 7 | 8 | 9 | pass |
+|---|---|---|---|---|---|---|
+| 1 in context, fix | elbow 74° | elbow 62° | roll 42°, elbow 62° | elbow 91° | elbow 67° | **0/5** |
+| 2 arm, fix | ✓ | elbow 3.3° | elbow 21.7° | elbow 14.1° | elbow 24.3° | **1/5** |
+| 3 arm, baseline | ✓ | ✓ | elbow 5.1°, α 0.08 | ✓ | ✓ | **4/5** |
+
+Verdict, per the pre-registration: the fix is not established, and it hurts arm-alone (1/5 against 4/5). The seed-0 success was a lucky seed. Failure endpoints in context: ctx-5 and ctx-7 land near the (−4, 57, 5)° minimum (roll 49–59°, elbow 2–14°). ctx-6, 8 and 9 get pitch and roll within 4–10° but leave the elbow at +2° to +30°. The arm-with-fix failures are all the elbow stopping short (−36° to −57°) with α biased low (0.20–0.28): the 16-px blur phase plus the shorter sharp phase (150 iterations) leaves the elbow and finish under-resolved. Metal not run, since the Vulkan result already fails.
+
+Still standing from the diagnosis: the sharp-loss local minimum and the sun-driven edge-gradient noise are both real. Neither blur nor 8 edge paths per sample, alone or together, is enough. Candidates for next time, not tested: more edge paths (32+) or a control variate for the per-side radiance, a longer sharp phase after the blur, and a pose-only phase with θ fixed at truth to separate the pose landscape from the finish fit.
