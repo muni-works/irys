@@ -4438,3 +4438,87 @@ code drift.
 estimator or the scene, such as more samples per iteration, a
 curriculum, or fixing θ while φ settles, rather than a bisect. That work
 is a new task and is not pre-registered here.
+
+### In-context pose fit: diagnosis (2026-12-17, mew's RTX 3090, Vulkan, shared)
+
+Diagnostics (branch `incontext-fit`; single runs, seeds 0 and 2, so they
+are evidence for a hypothesis, not scored results):
+
+- **The landscape.**
+  - `SCAN=line`: from the start pose to the truth, the in-context MSE
+    falls monotonically, 7.5e-3 → 2.8e-4.
+  - The in-context fits that fail mostly end near one pose: roll
+    +55–69°, elbow +5–20°.
+  - That pose (−4, 57, 5)° is a local minimum. Its MSE is 5.1e-3, lower
+    than the start's 7.5e-3, and the line from it to the truth first
+    rises to a 6.4e-3 ridge.
+  - With the image box-blurred at 16 px, that pose sits above the start
+    (7.4e-4 against 5.3e-4).
+  - With pitch and roll at truth, the 16-px-blurred MSE falls
+    monotonically from elbow 0° to −60° (`SCAN`).
+- **The gradient.** `--check` at the start, in context, 256-spp MSE
+  central differences.
+  - The estimate is not shown biased. At depth 1 on arm pixels
+    (`MASK=-1`), elbow: 32 seeds give −5.1e-3 ± 4.0e-3 and 256 seeds
+    +0.1e-3 ± 1.7e-3, against CD +3.8e-3. The policy `EDGE_POLICY=2d`
+    gives z 0.
+  - It is very noisy under the sun. At depth 1 on arm pixels, the edge
+    term's per-frame σ is about 7× the true elbow gradient. With
+    `--no-sun`, the same gate is quiet: σ is 30× smaller, z 2–3.
+  - Off the arm (`MASK=2`), every term matches.
+  - At full depth the secondary term adds heavy-tailed noise (per-seed σ
+    of about 0.3 against a pitch gradient of 0.015). In arm-alone the
+    signal is 12× larger and the noise only 2.5× larger, which is why
+    arm-alone converges.
+  - The mechanism: each edge sample's radiance jump is one path per side,
+    and under a κ = 40 sun on GGX metal that is hit or miss.
+- **Levers that did not converge in context** (seed 0 and/or 2):
+
+  | lever | worst φ error |
+  |---|---|
+  | `--mask 12` (loss near the arm's own silhouette) | 64–70° |
+  | `--no-secondary` | 130–139° (pitch and roll within 0.4°, but the elbow runs off) |
+  | `IRYS_SEC_N=16` | 40–123° |
+  | `--interior-spp 4` | 51–60° |
+  | `--pyramid` | 50–69° |
+  | `--blur 4` | 101° on seed 0; 3.5° on seed 2 |
+  | `--blur 16 --pose-only 300` alone | 56–85° (the elbow climbs to about 0°) |
+  | `--b1 0.97/0.99` | 39–75°; it also hurt arm-alone |
+  | `--edge-spp 8` alone | 73–75° |
+
+- **What converged (seed 0, one run):** `--edge-spp 8 --blur 16
+  --pose-only 300`. φ error (0.19, 0.03, −0.30)°; θ (0.301, 0.858, 0.879,
+  0.898). Reading: the blur removes the sharp loss's local minimum, and
+  averaging 8 paths per edge sample brings the edge term's SNR up enough
+  for the blurred descent to be followed. Each lever alone fails.
+
+### In-context pose fit fix: pre-registration (before any scored run)
+
+**Fix:** `--edge-spp 8 --blur 16`. The pose-only phase lasts 300
+iterations in context (of 600) and 150 alone (of 300), so θ keeps a
+phase. Seed 0 was used to choose it, so the sweep uses fresh seeds,
+k = 5..9.
+
+**Cells, Vulkan on mew's RTX 3090, at this branch's head:**
+
+1. **In context:** `--vis --iters 600 --edge-spp 8 --blur 16 --pose-only 300`.
+2. **Arm alone, with the fix:** `--control --vis --iters 300 --edge-spp 8 --blur 16 --pose-only 150`.
+3. **Arm alone, baseline:** `--control --vis --iters 300`, the same seeds.
+
+`IRYS_SEC_N=4` throughout. GPU utilisation, VRAM and load are recorded
+per run; wall time is not read.
+
+**Per-run bar, unchanged:** every φ error within ±2°, and every θ within
+±0.05 of truth.
+
+**Pass:** cell 1 converges on at least 4 of 5 seeds, and cell 2 scores no
+lower than cell 3 on the same seeds.
+
+**Fail readings:**
+
+- **Cell 1 ≤ 3/5:** the fix is not established. Its failures' endpoints
+  are reported against the (−4, 57, 5)° minimum.
+- **Cell 2 < cell 3:** the fix hurts arm-alone.
+
+**Metal:** a single confirmation run, cell 1 at seed 5, on the M4 Max.
+It is stated as one run, or skipped and said so.
