@@ -204,6 +204,34 @@ fn level(it: usize, pose_only: usize) -> usize {
     }
 }
 
+/// Per-channel weights over the image: 1 where a moving (arm) instance is
+/// within `r` px in the ID buffer `ids`, else 0 (`invert` swaps them).
+fn arm_mask(ids: &[u32], moving: &[usize], r: isize, invert: bool) -> Vec<f64> {
+    let (w, h) = SIZE;
+    let arm = |i: usize| ids[i] != vis::SKY && moving.contains(&(ids[i] as usize));
+    let mut m = vec![0.0; w * h * 3];
+    for y in 0..h as isize {
+        for x in 0..w as isize {
+            let mut near = false;
+            'n: for dy in -r..=r {
+                for dx in -r..=r {
+                    let (xx, yy) = ((x + dx).clamp(0, w as isize - 1), (y + dy).clamp(0, h as isize - 1));
+                    if arm(yy as usize * w + xx as usize) {
+                        near = true;
+                        break 'n;
+                    }
+                }
+            }
+            if near != invert {
+                for c in 0..3 {
+                    m[(y as usize * w + x as usize) * 3 + c] = 1.0;
+                }
+            }
+        }
+    }
+    m
+}
+
 fn npx_of() -> f64 {
     (SIZE.0 * SIZE.1 * 3) as f64
 }
@@ -217,6 +245,16 @@ fn main() {
     let mut no_secondary = false;
     let mut no_curves = false;
     let mut pyramid = false;
+    // --mask R: the fit's loss only on pixels within R px of the arm's own
+    // silhouette at the current pose (ID buffer), recomputed every iteration.
+    let mut fit_mask: Option<isize> = None;
+    // --b1 X: Adam's first-moment decay (default 0.9): how many iterations
+    // of the noisy gradient the step averages, ~1/(1−β₁).
+    let mut b1_arg = 0.9f64;
+    // --edge-spp K: paths per edge sample's side (default 1). The edge
+    // term's jump across an outline is one path's radiance per side; under
+    // the sun that is hit-or-miss, and in context it swamps the signal.
+    let mut edge_spp = 1u64;
     let mut sun: Option<[f64; 3]> = None;
     // --seed k shifts every per-iteration random stream by k·10⁶ (0 = the
     // published run); the target image and the start pose stay fixed.
@@ -231,6 +269,9 @@ fn main() {
             "--no-secondary" => no_secondary = true,
             "--no-curves" => no_curves = true,
             "--pyramid" => pyramid = true,
+            "--edge-spp" => edge_spp = val().parse().unwrap(),
+            "--b1" => b1_arg = val().parse().unwrap(),
+            "--mask" => fit_mask = Some(val().parse().unwrap()),
             "--target-only" => target_only = true,
             "--check" => check = true,
             "--blur" => blur_r = val().parse().unwrap(),
@@ -327,10 +368,52 @@ fn main() {
         None => accumulate(&mut gr, &reference, &truth_theta, 1000, 8),
     };
     arm::ppm(&out.join("target.ppm"), SIZE, &target, EXPOSURE);
+    if std::env::var("SCAN").as_deref() == Ok("line") {
+        // The MSE along the straight line from the start pose (t = 0) to
+        // the truth (t = 1), θ at truth: on the arm's pixels (within 4 px
+        // of its silhouette at the truth or at the pose, the union) and
+        // off them. Is there a descent to t = 1 from t = 0, and which
+        // pixels carry it?
+        // `LINE_FROM=p,r,e` (degrees) starts the line elsewhere.
+        let start: [f64; 3] = match std::env::var("LINE_FROM") {
+            Ok(v) => {
+                let d: Vec<f64> = v.split(',').map(|x| x.parse::<f64>().unwrap().to_radians()).collect();
+                [d[0], d[1], d[2]]
+            }
+            Err(_) => [truth_phi[0] + 0.30, truth_phi[1] - 0.22, truth_phi[2] + 0.40],
+        };
+        let tmask = {
+            rig.pose(&mut reference, &truth_phi);
+            arm_mask(vis::Visibility::new(&reference).ids(), &rig.moving, 4, false)
+        };
+        for k in -2..=10 {
+            let t = k as f64 / 8.0;
+            let p: [f64; 3] = std::array::from_fn(|j| start[j] + t * (truth_phi[j] - start[j]));
+            rig.pose(&mut reference, &p);
+            let pm = arm_mask(vis::Visibility::new(&reference).ids(), &rig.moving, 4, false);
+            gr.update_geometry(&reference);
+            let img = accumulate(&mut gr, &reference, &truth_theta, 3000, 8);
+            let (mut on, mut off) = (0.0, 0.0);
+            for i in 0..img.len() {
+                let e = ((img[i] - target[i]) as f64).powi(2) / npx_of();
+                if tmask[i] + pm[i] > 0.0 { on += e } else { off += e }
+            }
+            let bl: Vec<String> = [4usize, 8, 16]
+                .iter()
+                .map(|&rad| {
+                    let (bi, bt) = (blur(&img, rad), blur(&target, rad));
+                    let lb = bi.iter().zip(&bt).map(|(a, b)| (a - b).powi(2)).sum::<f64>() / npx_of();
+                    format!("blur{rad} {lb:.4e}")
+                })
+                .collect();
+            eprintln!("line t {t:+.3}  mse {:.4e}  arm {on:.4e}  rest {off:.4e}  {}", on + off, bl.join("  "));
+        }
+        return;
+    }
     if std::env::var("SCAN").is_ok() {
         // The loss along the elbow alone (pitch and roll at truth, θ at
         // truth): is there a minimum short of the truth?
-        for k in 0..=14 {
+        for k in 0..=22 {
             let e = (-80.0 + 5.0 * k as f64).to_radians();
             let p = [truth_phi[0], truth_phi[1], e];
             rig.pose(&mut reference, &p);
@@ -650,7 +733,7 @@ fn main() {
     let tail = 40;
     // Pose first: until the silhouettes overlap, the finish would only
     // learn to brighten what is in the wrong place.
-    let (b1, b2) = (0.9, 0.99);
+    let (b1, b2) = (b1_arg, 0.99);
     let (lr_phi, lr_theta) = (0.03, 0.04);
     let (mut m, mut v, mut avg) = ([0.0; 7], [0.0; 7], [0.0; 7]);
     let mut csv = fs::File::create(out.join("loss.csv")).unwrap();
@@ -716,7 +799,7 @@ fn main() {
         // compares box-blurred images, `|B I − B T|²`, whose adjoint is
         // `Bᵀ 2 (B I − B T)` (B is symmetric up to the clamped border).
         let lv = if pyramid { level(it, pose_only) } else { 1 };
-        let d_img: Vec<f64> = if lv > 1 {
+        let mut d_img: Vec<f64> = if lv > 1 {
             let i64v: Vec<f64> = img.iter().map(|&x| x as f64).collect();
             let (a, b) = (down(&i64v, lv), down(&target64, lv));
             let nd = a.len() as f64;
@@ -735,6 +818,11 @@ fn main() {
                 .map(|(a, b)| 2.0 * (a - b) as f64 / npx)
                 .collect()
         };
+        if let Some(r) = fit_mask {
+            let vb = vis::Visibility::new(&scene);
+            let mk = arm_mask(vb.ids(), &rig.moving, r, false);
+            d_img.iter_mut().zip(&mk).for_each(|(d, m)| *d *= m);
+        }
         ge.update_geometry(&scene);
         let es = 7000 + it as u64 + seed * 1_000_000;
         let g_edge = if use_vis {
@@ -748,7 +836,15 @@ fn main() {
                 n_edge,
                 es,
                 Some(&vb),
-                |s| gpu::widen(&ge.forward(s, &theta, es)),
+                |s| {
+                    let mut l = gpu::widen(&ge.forward(s, &theta, es));
+                    for j in 1..edge_spp {
+                        let lj = gpu::widen(&ge.forward(s, &theta, es + j * 100_000_000));
+                        l.iter_mut().zip(&lj).for_each(|(a, b)| *a += b);
+                    }
+                    l.iter_mut().for_each(|a| *a /= edge_spp as f64);
+                    l
+                },
             )
             .0
         } else {
