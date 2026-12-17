@@ -369,7 +369,14 @@ fn main() {
         // of its silhouette at the truth or at the pose, the union) and
         // off them. Is there a descent to t = 1 from t = 0, and which
         // pixels carry it?
-        let start = [truth_phi[0] + 0.30, truth_phi[1] - 0.22, truth_phi[2] + 0.40];
+        // `LINE_FROM=p,r,e` (degrees) starts the line elsewhere.
+        let start: [f64; 3] = match std::env::var("LINE_FROM") {
+            Ok(v) => {
+                let d: Vec<f64> = v.split(',').map(|x| x.parse::<f64>().unwrap().to_radians()).collect();
+                [d[0], d[1], d[2]]
+            }
+            Err(_) => [truth_phi[0] + 0.30, truth_phi[1] - 0.22, truth_phi[2] + 0.40],
+        };
         let tmask = {
             rig.pose(&mut reference, &truth_phi);
             arm_mask(vis::Visibility::new(&reference).ids(), &rig.moving, 4, false)
