@@ -251,6 +251,10 @@ fn main() {
     // --b1 X: Adam's first-moment decay (default 0.9): how many iterations
     // of the noisy gradient the step averages, ~1/(1−β₁).
     let mut b1_arg = 0.9f64;
+    // --edge-spp K: paths per edge sample's side (default 1). The edge
+    // term's jump across an outline is one path's radiance per side; under
+    // the sun that is hit-or-miss, and in context it swamps the signal.
+    let mut edge_spp = 1u64;
     let mut sun: Option<[f64; 3]> = None;
     // --seed k shifts every per-iteration random stream by k·10⁶ (0 = the
     // published run); the target image and the start pose stay fixed.
@@ -265,6 +269,7 @@ fn main() {
             "--no-secondary" => no_secondary = true,
             "--no-curves" => no_curves = true,
             "--pyramid" => pyramid = true,
+            "--edge-spp" => edge_spp = val().parse().unwrap(),
             "--b1" => b1_arg = val().parse().unwrap(),
             "--mask" => fit_mask = Some(val().parse().unwrap()),
             "--target-only" => target_only = true,
@@ -831,7 +836,15 @@ fn main() {
                 n_edge,
                 es,
                 Some(&vb),
-                |s| gpu::widen(&ge.forward(s, &theta, es)),
+                |s| {
+                    let mut l = gpu::widen(&ge.forward(s, &theta, es));
+                    for j in 1..edge_spp {
+                        let lj = gpu::widen(&ge.forward(s, &theta, es + j * 100_000_000));
+                        l.iter_mut().zip(&lj).for_each(|(a, b)| *a += b);
+                    }
+                    l.iter_mut().for_each(|a| *a /= edge_spp as f64);
+                    l
+                },
             )
             .0
         } else {
