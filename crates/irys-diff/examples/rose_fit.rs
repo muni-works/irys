@@ -248,6 +248,9 @@ fn main() {
     // --mask R: the fit's loss only on pixels within R px of the arm's own
     // silhouette at the current pose (ID buffer), recomputed every iteration.
     let mut fit_mask: Option<isize> = None;
+    // --b1 X: Adam's first-moment decay (default 0.9): how many iterations
+    // of the noisy gradient the step averages, ~1/(1−β₁).
+    let mut b1_arg = 0.9f64;
     let mut sun: Option<[f64; 3]> = None;
     // --seed k shifts every per-iteration random stream by k·10⁶ (0 = the
     // published run); the target image and the start pose stay fixed.
@@ -262,6 +265,7 @@ fn main() {
             "--no-secondary" => no_secondary = true,
             "--no-curves" => no_curves = true,
             "--pyramid" => pyramid = true,
+            "--b1" => b1_arg = val().parse().unwrap(),
             "--mask" => fit_mask = Some(val().parse().unwrap()),
             "--target-only" => target_only = true,
             "--check" => check = true,
@@ -709,7 +713,7 @@ fn main() {
     let tail = 40;
     // Pose first: until the silhouettes overlap, the finish would only
     // learn to brighten what is in the wrong place.
-    let (b1, b2) = (0.9, 0.99);
+    let (b1, b2) = (b1_arg, 0.99);
     let (lr_phi, lr_theta) = (0.03, 0.04);
     let (mut m, mut v, mut avg) = ([0.0; 7], [0.0; 7], [0.0; 7]);
     let mut csv = fs::File::create(out.join("loss.csv")).unwrap();
