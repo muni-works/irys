@@ -204,6 +204,34 @@ fn level(it: usize, pose_only: usize) -> usize {
     }
 }
 
+/// Per-channel weights over the image: 1 where a moving (arm) instance is
+/// within `r` px in the ID buffer `ids`, else 0 (`invert` swaps them).
+fn arm_mask(ids: &[u32], moving: &[usize], r: isize, invert: bool) -> Vec<f64> {
+    let (w, h) = SIZE;
+    let arm = |i: usize| ids[i] != vis::SKY && moving.contains(&(ids[i] as usize));
+    let mut m = vec![0.0; w * h * 3];
+    for y in 0..h as isize {
+        for x in 0..w as isize {
+            let mut near = false;
+            'n: for dy in -r..=r {
+                for dx in -r..=r {
+                    let (xx, yy) = ((x + dx).clamp(0, w as isize - 1), (y + dy).clamp(0, h as isize - 1));
+                    if arm(yy as usize * w + xx as usize) {
+                        near = true;
+                        break 'n;
+                    }
+                }
+            }
+            if near != invert {
+                for c in 0..3 {
+                    m[(y as usize * w + x as usize) * 3 + c] = 1.0;
+                }
+            }
+        }
+    }
+    m
+}
+
 fn npx_of() -> f64 {
     (SIZE.0 * SIZE.1 * 3) as f64
 }
@@ -217,6 +245,9 @@ fn main() {
     let mut no_secondary = false;
     let mut no_curves = false;
     let mut pyramid = false;
+    // --mask R: the fit's loss only on pixels within R px of the arm's own
+    // silhouette at the current pose (ID buffer), recomputed every iteration.
+    let mut fit_mask: Option<isize> = None;
     let mut sun: Option<[f64; 3]> = None;
     // --seed k shifts every per-iteration random stream by k·10⁶ (0 = the
     // published run); the target image and the start pose stay fixed.
@@ -231,6 +262,7 @@ fn main() {
             "--no-secondary" => no_secondary = true,
             "--no-curves" => no_curves = true,
             "--pyramid" => pyramid = true,
+            "--mask" => fit_mask = Some(val().parse().unwrap()),
             "--target-only" => target_only = true,
             "--check" => check = true,
             "--blur" => blur_r = val().parse().unwrap(),
@@ -327,6 +359,33 @@ fn main() {
         None => accumulate(&mut gr, &reference, &truth_theta, 1000, 8),
     };
     arm::ppm(&out.join("target.ppm"), SIZE, &target, EXPOSURE);
+    if std::env::var("SCAN").as_deref() == Ok("line") {
+        // The MSE along the straight line from the start pose (t = 0) to
+        // the truth (t = 1), θ at truth: on the arm's pixels (within 4 px
+        // of its silhouette at the truth or at the pose, the union) and
+        // off them. Is there a descent to t = 1 from t = 0, and which
+        // pixels carry it?
+        let start = [truth_phi[0] + 0.30, truth_phi[1] - 0.22, truth_phi[2] + 0.40];
+        let tmask = {
+            rig.pose(&mut reference, &truth_phi);
+            arm_mask(vis::Visibility::new(&reference).ids(), &rig.moving, 4, false)
+        };
+        for k in -2..=10 {
+            let t = k as f64 / 8.0;
+            let p: [f64; 3] = std::array::from_fn(|j| start[j] + t * (truth_phi[j] - start[j]));
+            rig.pose(&mut reference, &p);
+            let pm = arm_mask(vis::Visibility::new(&reference).ids(), &rig.moving, 4, false);
+            gr.update_geometry(&reference);
+            let img = accumulate(&mut gr, &reference, &truth_theta, 3000, 8);
+            let (mut on, mut off) = (0.0, 0.0);
+            for i in 0..img.len() {
+                let e = ((img[i] - target[i]) as f64).powi(2) / npx_of();
+                if tmask[i] + pm[i] > 0.0 { on += e } else { off += e }
+            }
+            eprintln!("line t {t:+.3}  mse {:.4e}  arm {on:.4e}  rest {off:.4e}", on + off);
+        }
+        return;
+    }
     if std::env::var("SCAN").is_ok() {
         // The loss along the elbow alone (pitch and roll at truth, θ at
         // truth): is there a minimum short of the truth?
@@ -716,7 +775,7 @@ fn main() {
         // compares box-blurred images, `|B I − B T|²`, whose adjoint is
         // `Bᵀ 2 (B I − B T)` (B is symmetric up to the clamped border).
         let lv = if pyramid { level(it, pose_only) } else { 1 };
-        let d_img: Vec<f64> = if lv > 1 {
+        let mut d_img: Vec<f64> = if lv > 1 {
             let i64v: Vec<f64> = img.iter().map(|&x| x as f64).collect();
             let (a, b) = (down(&i64v, lv), down(&target64, lv));
             let nd = a.len() as f64;
@@ -735,6 +794,11 @@ fn main() {
                 .map(|(a, b)| 2.0 * (a - b) as f64 / npx)
                 .collect()
         };
+        if let Some(r) = fit_mask {
+            let vb = vis::Visibility::new(&scene);
+            let mk = arm_mask(vb.ids(), &rig.moving, r, false);
+            d_img.iter_mut().zip(&mk).for_each(|(d, m)| *d *= m);
+        }
         ge.update_geometry(&scene);
         let es = 7000 + it as u64 + seed * 1_000_000;
         let g_edge = if use_vis {
